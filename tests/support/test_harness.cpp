@@ -94,7 +94,6 @@ struct RunState {
   std::size_t checks_failed = 0;
   std::vector<std::string> failures;
   std::string current;
-  bool filter_matched = false;
 };
 
 RunState& state() {
@@ -131,14 +130,19 @@ std::string display(std::nullptr_t) { return "nullptr"; }
 
 int run_all(int argc, char** argv) {
   std::string filter;
-  if (argc > 1) {
+  // `--case suite.name` runs exactly that case; nothing else counts as success.
+  const bool exact = argc == 3 && std::string(argv[1]) == "--case";
+  if (exact) {
+    filter = argv[2];
+  } else if (argc > 1) {
     filter = argv[1];
   }
   std::size_t passed = 0;
   std::size_t failed = 0;
   for (const TestCase& test : registry()) {
     const std::string full_name = test.suite + "." + test.name;
-    if (!filter.empty() && full_name.find(filter) == std::string::npos) {
+    if (exact ? full_name != filter && test.name != filter
+              : !filter.empty() && full_name.find(filter) == std::string::npos) {
       continue;
     }
     const std::size_t before = state().checks_failed;
@@ -166,6 +170,15 @@ int run_all(int argc, char** argv) {
   }
   std::cout << "\n" << passed << " passed, " << failed << " failed\n";
   std::cout.flush();
+  if (exact && passed + failed != 1) {
+    std::cout << "no such case: " << filter << "\n";
+    return 2;
+  }
+  if (passed + failed == 0) {
+    // A run that executed nothing has shown nothing.
+    std::cout << "no case matches: " << filter << "\n";
+    return 2;
+  }
   return failed == 0 ? 0 : 1;
 }
 

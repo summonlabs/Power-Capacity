@@ -29,6 +29,7 @@ ReasonCode degraded_reason(StateCause cause) noexcept {
       return ReasonCode::DomainDegradedMaintenance;
     case StateCause::Fault:
       return ReasonCode::DomainDegradedFault;
+    case StateCause::Decommissioned:
     case StateCause::EvidenceUnknown:
     case StateCause::None:
       break;

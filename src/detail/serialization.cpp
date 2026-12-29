@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <span>
 #include <string>
@@ -33,6 +34,29 @@ enum class Section : std::uint32_t {
   AppliedOperations = 6,
 };
 
+/// The bound of a text field. The length prefix is 32 bits wide, so a wider bound is
+/// one that no text can reach.
+std::uint32_t text_bound(std::size_t limit) noexcept {
+  constexpr std::size_t widest = std::numeric_limits<std::uint32_t>::max();
+  return static_cast<std::uint32_t>(std::min(limit, widest));
+}
+
+/// How many entries to reserve for a declared count: never more than the bytes that
+/// follow can hold.
+std::size_t reservation(std::uint32_t declared, const ByteReader& reader,
+                        std::size_t smallest_entry) noexcept {
+  return std::min(static_cast<std::size_t>(declared), reader.remaining() / smallest_entry);
+}
+
+Status check_encoded_count(std::size_t actual, std::size_t limit, const char* what) {
+  if (actual > limit) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "too many " + std::string(what) + " to encode: " + std::to_string(actual) +
+                             ", limit is " + std::to_string(limit));
+  }
+  return Status::success();
+}
+
 Status encode_evidence(ByteWriter& writer, const std::optional<EvidenceRef>& evidence,
                        const ResourceLimits& limits) {
   if (!evidence.has_value()) {
@@ -40,11 +64,11 @@ Status encode_evidence(ByteWriter& writer, const std::optional<EvidenceRef>& evi
     return Status::success();
   }
   writer.u8(1);
-  Status status = writer.text(evidence->id.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+  Status status = writer.text(evidence->id.value(), text_bound(limits.max_identifier_bytes));
   if (!status.ok()) {
     return status;
   }
-  status = writer.text(evidence->source.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+  status = writer.text(evidence->source.value(), text_bound(limits.max_identifier_bytes));
   if (!status.ok()) {
     return status;
   }
@@ -56,12 +80,12 @@ Status encode_evidence(ByteWriter& writer, const std::optional<EvidenceRef>& evi
 }
 
 Result<EvidenceRef> decode_evidence(ByteReader& reader, const ResourceLimits& limits) {
-  const Result<std::string> id = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+  const Result<std::string> id = reader.text(text_bound(limits.max_identifier_bytes));
   if (!id.ok()) {
     return id.status();
   }
   const Result<std::string> source =
-      reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+      reader.text(text_bound(limits.max_identifier_bytes));
   if (!source.ok()) {
     return source.status();
   }
@@ -84,12 +108,14 @@ Result<EvidenceRef> decode_evidence(ByteReader& reader, const ResourceLimits& li
   const Result<EvidenceId> parsed_id =
       EvidenceId::parse(id.value(), limits.max_identifier_bytes);
   if (!parsed_id.ok()) {
-    return parsed_id.status();
+    return Status::error(StatusCode::Corruption,
+                         "invalid evidence id: " + parsed_id.status().message());
   }
   const Result<SourceId> parsed_source =
       SourceId::parse(source.value(), limits.max_identifier_bytes);
   if (!parsed_source.ok()) {
-    return parsed_source.status();
+    return Status::error(StatusCode::Corruption,
+                         "invalid evidence source id: " + parsed_source.status().message());
   }
   EvidenceRef evidence;
   evidence.id = parsed_id.value();
@@ -110,7 +136,7 @@ Status encode_source_generations(ByteWriter& writer,
   writer.u32(static_cast<std::uint32_t>(generations.size()));
   for (const auto& entry : generations) {
     const Status status =
-        writer.text(entry.first.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        writer.text(entry.first.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -132,7 +158,7 @@ Status decode_source_generations(ByteReader& reader, const ResourceLimits& limit
   }
   for (std::uint32_t index = 0; index < count.value(); ++index) {
     const Result<std::string> source =
-        reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        reader.text(text_bound(limits.max_identifier_bytes));
     if (!source.ok()) {
       return source.status();
     }
@@ -157,7 +183,7 @@ Status encode_meta(ByteWriter& writer, const CapacityContent& content, const Res
   if (!status.ok()) {
     return status;
   }
-  status = writer.text(content.created_path, static_cast<std::uint32_t>(limits.max_path_bytes));
+  status = writer.text(content.created_path, text_bound(limits.max_path_bytes));
   if (!status.ok()) {
     return status;
   }
@@ -172,23 +198,27 @@ Status encode_meta(ByteWriter& writer, const CapacityContent& content, const Res
 
 Status encode_domains(ByteWriter& writer, const CapacityContent& content,
                       const ResourceLimits& limits) {
+  const Status counted = check_encoded_count(content.domains.size(), limits.max_domains, "domains");
+  if (!counted.ok()) {
+    return counted;
+  }
   writer.u32(static_cast<std::uint32_t>(content.domains.size()));
   for (const auto& entry : content.domains) {
     const PowerDomain& domain = entry.second;
     Status status =
-        writer.text(domain.id.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        writer.text(domain.id.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
     writer.u8(static_cast<std::uint8_t>(domain.kind));
-    status = writer.text(domain.label, static_cast<std::uint32_t>(limits.max_label_bytes));
+    status = writer.text(domain.label, text_bound(limits.max_label_bytes));
     if (!status.ok()) {
       return status;
     }
     if (domain.parent.has_value()) {
       writer.u8(1);
       status =
-          writer.text(domain.parent->value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+          writer.text(domain.parent->value(), text_bound(limits.max_identifier_bytes));
       if (!status.ok()) {
         return status;
       }
@@ -217,21 +247,25 @@ Status encode_domains(ByteWriter& writer, const CapacityContent& content,
 }
 
 Status encode_loads(ByteWriter& writer, const CapacityContent& content, const ResourceLimits& limits) {
+  const Status counted = check_encoded_count(content.loads.size(), limits.max_loads, "loads");
+  if (!counted.ok()) {
+    return counted;
+  }
   writer.u32(static_cast<std::uint32_t>(content.loads.size()));
   for (const auto& entry : content.loads) {
     const LoadRecord& load = entry.second;
     Status status =
-        writer.text(load.id.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        writer.text(load.id.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
-    status = writer.text(load.domain.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    status = writer.text(load.domain.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
     writer.u8(static_cast<std::uint8_t>(load.load_class));
     writer.i64(load.load.milliwatts());
-    status = writer.text(load.authority.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    status = writer.text(load.authority.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -239,7 +273,7 @@ Status encode_loads(ByteWriter& writer, const CapacityContent& content, const Re
     if (!status.ok()) {
       return status;
     }
-    status = writer.text(load.label, static_cast<std::uint32_t>(limits.max_label_bytes));
+    status = writer.text(load.label, text_bound(limits.max_label_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -248,18 +282,27 @@ Status encode_loads(ByteWriter& writer, const CapacityContent& content, const Re
 }
 
 Status encode_groups(ByteWriter& writer, const CapacityContent& content, const ResourceLimits& limits) {
+  const Status counted = check_encoded_count(content.groups.size(), limits.max_groups, "redundancy groups");
+  if (!counted.ok()) {
+    return counted;
+  }
   writer.u32(static_cast<std::uint32_t>(content.groups.size()));
   for (const auto& entry : content.groups) {
     const RedundancyGroup& group = entry.second;
     Status status =
-        writer.text(group.id.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        writer.text(group.id.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
     writer.u8(static_cast<std::uint8_t>(group.declared_class));
+    status = check_encoded_count(group.members.size(), limits.max_members_per_group,
+                                 "members of one redundancy group");
+    if (!status.ok()) {
+      return status;
+    }
     writer.u32(static_cast<std::uint32_t>(group.members.size()));
     for (const DomainId& member : group.members) {
-      status = writer.text(member.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+      status = writer.text(member.value(), text_bound(limits.max_identifier_bytes));
       if (!status.ok()) {
         return status;
       }
@@ -270,7 +313,7 @@ Status encode_groups(ByteWriter& writer, const CapacityContent& content, const R
       return status;
     }
     status = writer.text(group.policy_authority.value(),
-                         static_cast<std::uint32_t>(limits.max_identifier_bytes));
+                         text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -278,7 +321,7 @@ Status encode_groups(ByteWriter& writer, const CapacityContent& content, const R
     if (!status.ok()) {
       return status;
     }
-    status = writer.text(group.label, static_cast<std::uint32_t>(limits.max_label_bytes));
+    status = writer.text(group.label, text_bound(limits.max_label_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -294,7 +337,7 @@ Status encode_sources(ByteWriter& writer, const CapacityContent& content,
   writer.u32(static_cast<std::uint32_t>(content.source_generations.size()));
   for (const auto& entry : content.source_generations) {
     const Status status =
-        writer.text(entry.first.value(), static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        writer.text(entry.first.value(), text_bound(limits.max_identifier_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -311,7 +354,7 @@ Status encode_applied(ByteWriter& writer, const CapacityContent& content,
   writer.u32(static_cast<std::uint32_t>(content.applied_operations.size()));
   for (const AppliedOperation& operation : content.applied_operations) {
     const Status status = writer.text(operation.key.value(),
-                                      static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+                                      text_bound(limits.max_idempotency_key_bytes));
     if (!status.ok()) {
       return status;
     }
@@ -365,6 +408,10 @@ Result<CapacityContent> decode_meta(ByteReader& reader, const ResourceLimits& li
   if (!identity.ok()) {
     return identity.status();
   }
+  if (identity.value() == StoreIdentity{}.to_hex()) {
+    return Status::error(StatusCode::InvariantViolation,
+                         "artifact store identity must not be all zero");
+  }
   const Result<StoreIdentity> parsed_identity = StoreIdentity::parse(identity.value());
   if (!parsed_identity.ok()) {
     return Status::error(StatusCode::Corruption,
@@ -372,7 +419,7 @@ Result<CapacityContent> decode_meta(ByteReader& reader, const ResourceLimits& li
   }
   content.store_identity = parsed_identity.value();
 
-  const Result<std::string> path = reader.text(static_cast<std::uint32_t>(limits.max_path_bytes));
+  const Result<std::string> path = reader.text(text_bound(limits.max_path_bytes));
   if (!path.ok()) {
     return path.status();
   }
@@ -505,7 +552,7 @@ Status decode_domains(ByteReader& reader, const ResourceLimits& limits, Capacity
                              " domains, above the limit of " + std::to_string(limits.max_domains));
   }
   for (std::uint32_t index = 0; index < count.value(); ++index) {
-    const Result<std::string> id = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Result<std::string> id = reader.text(text_bound(limits.max_identifier_bytes));
     if (!id.ok()) {
       return id.status();
     }
@@ -522,7 +569,7 @@ Status decode_domains(ByteReader& reader, const ResourceLimits& limits, Capacity
     }
     domain.kind = kind.value();
 
-    const Result<std::string> label = reader.text(static_cast<std::uint32_t>(limits.max_label_bytes));
+    const Result<std::string> label = reader.text(text_bound(limits.max_label_bytes));
     if (!label.ok()) {
       return label.status();
     }
@@ -537,7 +584,7 @@ Status decode_domains(ByteReader& reader, const ResourceLimits& limits, Capacity
     }
     if (has_parent.value() == 1) {
       const Result<std::string> parent =
-          reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+          reader.text(text_bound(limits.max_identifier_bytes));
       if (!parent.ok()) {
         return parent.status();
       }
@@ -654,7 +701,7 @@ Status decode_loads(ByteReader& reader, const ResourceLimits& limits, CapacityCo
                              " loads, above the limit of " + std::to_string(limits.max_loads));
   }
   for (std::uint32_t index = 0; index < count.value(); ++index) {
-    const Result<std::string> id = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Result<std::string> id = reader.text(text_bound(limits.max_identifier_bytes));
     if (!id.ok()) {
       return id.status();
     }
@@ -665,7 +712,7 @@ Status decode_loads(ByteReader& reader, const ResourceLimits& limits, CapacityCo
     LoadRecord load;
     load.id = parsed_id.value();
 
-    const Result<std::string> domain = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Result<std::string> domain = reader.text(text_bound(limits.max_identifier_bytes));
     if (!domain.ok()) {
       return domain.status();
     }
@@ -689,7 +736,7 @@ Status decode_loads(ByteReader& reader, const ResourceLimits& limits, CapacityCo
     load.load = Power(watts.value());
 
     const Result<std::string> authority =
-        reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        reader.text(text_bound(limits.max_identifier_bytes));
     if (!authority.ok()) {
       return authority.status();
     }
@@ -716,7 +763,7 @@ Status decode_loads(ByteReader& reader, const ResourceLimits& limits, CapacityCo
       load.evidence = evidence.value();
     }
 
-    const Result<std::string> label = reader.text(static_cast<std::uint32_t>(limits.max_label_bytes));
+    const Result<std::string> label = reader.text(text_bound(limits.max_label_bytes));
     if (!label.ok()) {
       return label.status();
     }
@@ -742,7 +789,7 @@ Status decode_groups(ByteReader& reader, const ResourceLimits& limits, CapacityC
                              std::to_string(limits.max_groups));
   }
   for (std::uint32_t index = 0; index < count.value(); ++index) {
-    const Result<std::string> id = reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+    const Result<std::string> id = reader.text(text_bound(limits.max_identifier_bytes));
     if (!id.ok()) {
       return id.status();
     }
@@ -770,10 +817,10 @@ Status decode_groups(ByteReader& reader, const ResourceLimits& limits, CapacityC
                                " members for one group, above the limit of " +
                                std::to_string(limits.max_members_per_group));
     }
-    group.members.reserve(member_count.value());
+    group.members.reserve(reservation(member_count.value(), reader, 4));
     for (std::uint32_t member_index = 0; member_index < member_count.value(); ++member_index) {
       const Result<std::string> member =
-          reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+          reader.text(text_bound(limits.max_identifier_bytes));
       if (!member.ok()) {
         return member.status();
       }
@@ -809,7 +856,7 @@ Status decode_groups(ByteReader& reader, const ResourceLimits& limits, CapacityC
     }
 
     const Result<std::string> authority =
-        reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        reader.text(text_bound(limits.max_identifier_bytes));
     if (!authority.ok()) {
       return authority.status();
     }
@@ -826,7 +873,7 @@ Status decode_groups(ByteReader& reader, const ResourceLimits& limits, CapacityC
       return sources;
     }
 
-    const Result<std::string> label = reader.text(static_cast<std::uint32_t>(limits.max_label_bytes));
+    const Result<std::string> label = reader.text(text_bound(limits.max_label_bytes));
     if (!label.ok()) {
       return label.status();
     }
@@ -852,7 +899,7 @@ Status decode_sources(ByteReader& reader, const ResourceLimits& limits, Capacity
   }
   for (std::uint32_t index = 0; index < count.value(); ++index) {
     const Result<std::string> source =
-        reader.text(static_cast<std::uint32_t>(limits.max_identifier_bytes));
+        reader.text(text_bound(limits.max_identifier_bytes));
     if (!source.ok()) {
       return source.status();
     }
@@ -883,10 +930,10 @@ Status decode_applied(ByteReader& reader, const ResourceLimits& limits, Capacity
                              " applied operations, above the limit of " +
                              std::to_string(limits.max_applied_operations));
   }
-  content.applied_operations.reserve(count.value());
+  content.applied_operations.reserve(reservation(count.value(), reader, 12));
   for (std::uint32_t index = 0; index < count.value(); ++index) {
     const Result<std::string> key =
-        reader.text(static_cast<std::uint32_t>(limits.max_idempotency_key_bytes));
+        reader.text(text_bound(limits.max_idempotency_key_bytes));
     if (!key.ok()) {
       return key.status();
     }
@@ -963,6 +1010,12 @@ Result<EncodedArtifact> encode_artifact(const CapacityContent& content,
   }
 
   const std::span<const std::byte> payload_bytes(payload.buffer().data(), payload.buffer().size());
+  if (payload_bytes.size() > limits.max_payload_bytes) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "encoded payload of " + std::to_string(payload_bytes.size()) +
+                             " bytes exceeds the configured limit of " +
+                             std::to_string(limits.max_payload_bytes));
+  }
   const std::uint32_t payload_crc = crc32c(payload_bytes);
 
   ByteWriter header;
@@ -1062,7 +1115,7 @@ Result<DecodedArtifact> decode_artifact(std::span<const std::byte> artifact,
   }
   if (flags.value() != 0) {
     return Status::error(StatusCode::IncompatibleVersion,
-                         "artifact declares unsupported flags 0x" + std::to_string(flags.value()));
+                         "artifact declares unsupported flags " + std::to_string(flags.value()));
   }
   const std::span<const std::byte> header_prefix = header.first(kHeaderCrcOffset);
   if (crc32c(header_prefix) != header_crc.value()) {

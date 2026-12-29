@@ -103,12 +103,18 @@ class Status {
 };
 
 /// A value or a typed error. Constructing from a non-Ok `Status` yields an error
-/// result; the value is never observable in that case.
+/// result; the value is never observable in that case. A successful `Status` carries
+/// no value, so constructing from one is itself an error, `InvariantViolation`.
 template <typename T>
 class Result {
  public:
   Result(T value) : value_(std::move(value)) {}          // NOLINT(google-explicit-constructor)
-  Result(Status status) : status_(std::move(status)) {}  // NOLINT(google-explicit-constructor)
+  Result(Status status) : status_(std::move(status)) {   // NOLINT(google-explicit-constructor)
+    if (status_.ok()) {
+      status_ = Status::error(StatusCode::InvariantViolation,
+                              "a result was built from a successful status without a value");
+    }
+  }
 
   bool ok() const noexcept { return status_.ok(); }
   explicit operator bool() const noexcept { return ok(); }

@@ -24,6 +24,17 @@ else()
   target_compile_options(consumer PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
+# A program finds a shared library on Windows only beside itself or in the search path.
+# Without the library beside it the consumer would not start.
+if(WIN32)
+  add_custom_command(TARGET consumer POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E
+      "$<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:consumer>>,copy_if_different,true>"
+      $<TARGET_RUNTIME_DLLS:consumer> "$<TARGET_FILE_DIR:consumer>"
+    COMMAND_EXPAND_LISTS
+    VERBATIM)
+endif()
+
 # Runs the consumer through a real minimal lifecycle: create a durable store,
 # commit a model, close, reopen, revalidate, query, and evaluate a candidate.
 add_custom_target(run_consumer

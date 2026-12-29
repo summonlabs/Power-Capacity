@@ -55,7 +55,8 @@ struct ClampedDifference {
 
 /// Subtraction that clamps a negative result to zero and reports that it did so.
 /// Capacity accounting uses this so that an overcommitted domain reports zero
-/// headroom together with an explicit reason instead of a negative number.
+/// headroom together with an explicit reason instead of a negative number. A
+/// positive difference above the 64-bit range is held at its upper end.
 ClampedDifference subtract_power_clamped(Power left, Power right) noexcept;
 
 Power max_power(Power left, Power right) noexcept;

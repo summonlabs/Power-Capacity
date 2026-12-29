@@ -169,12 +169,12 @@ Result<ReservePolicy::Mode> parse_reserve_mode(std::string_view text) {
   return unknown_token("reserve mode", text);
 }
 
-Status validate_domain(const PowerDomain& domain, const ResourceLimits& limits) {
+Status detail::validate_stored_domain(const PowerDomain& domain, const ResourceLimits& limits) {
   Status status = validate_identifier(domain.id.value(), limits.max_identifier_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "domain id: " + status.message());
   }
-  status = validate_label(domain.label, limits.max_label_bytes);
+  status = validate_stored_label(domain.label, limits.max_label_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "domain label: " + status.message());
   }
@@ -209,6 +209,18 @@ Status validate_domain(const PowerDomain& domain, const ResourceLimits& limits) 
                          "domain '" + domain.id.value() + "' declares a capacity above the " +
                              std::to_string(limits.max_component_milliwatts) +
                              " mW per-component limit");
+  }
+
+  if (static_cast<std::uint8_t>(domain.kind) > static_cast<std::uint8_t>(DomainKind::Other) ||
+      static_cast<std::uint8_t>(domain.state) >
+          static_cast<std::uint8_t>(OperationalState::Unavailable) ||
+      static_cast<std::uint8_t>(domain.state_cause) >
+          static_cast<std::uint8_t>(StateCause::Decommissioned) ||
+      static_cast<std::uint8_t>(domain.reserve.mode) >
+          static_cast<std::uint8_t>(ReservePolicy::Mode::GreaterOfAbsoluteAndRatio)) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "domain '" + domain.id.value() +
+                             "' declares an unknown kind, state, state cause, or reserve mode");
   }
 
   switch (domain.state) {
@@ -309,6 +321,18 @@ Status validate_domain(const PowerDomain& domain, const ResourceLimits& limits) 
     return status;
   }
   return detail::validate_source_generations(domain.source_generations, limits, "domain");
+}
+
+Status validate_domain(const PowerDomain& domain, const ResourceLimits& limits) {
+  Status status = detail::validate_stored_domain(domain, limits);
+  if (!status.ok()) {
+    return status;
+  }
+  status = validate_label(domain.label, limits.max_label_bytes);
+  if (!status.ok()) {
+    return Status::error(status.code(), "domain label: " + status.message());
+  }
+  return Status::success();
 }
 
 }  // namespace power_capacity

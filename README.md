@@ -323,7 +323,7 @@ precedence:
 | C3 | Engine closed, not revalidated, or expected generation stale | whole call: typed error |
 | C4 | Target domain not in the model | `refused`, `domain_not_found` |
 | C5 | Identity already committed | `refused`, `load_already_committed` |
-| C6 | Evidence missing, not yet valid, or stale on any node of the path | `indeterminate` |
+| C6 | Evidence missing, not yet valid, or stale on any node of the path, or on any member of a group on the path | `indeterminate` |
 | C7 | Any node of the path unavailable | `refused`, `unavailable` |
 | C8 | A group on the path is at or beyond its tolerance | `refused`, `redundancy_violated` |
 | C9 | Insufficient headroom at the bottleneck | `refused`, `capacity_exceeded`, reason `insufficient_headroom` |
@@ -358,7 +358,9 @@ clock — so evaluation is deterministic and replayable:
 A domain whose evidence is not current produces an assessment with
 `known == false` and a reason, and no derivation at all. It is never reported as
 zero. Evidence is evaluated from the queried domain outward, so the reason reported
-is the one closest to the question.
+is the one closest to the question. The members of the redundancy groups on the path
+follow: a group's headroom is derived from the declarations of all its members, so a
+member without current evidence leaves the answer unknown as well.
 
 ### Capacity generation and source generations
 
@@ -483,7 +485,8 @@ consequence is stated in [Honest limitations](#honest-limitations).
 A store file can be replaced by an *older but perfectly valid copy of itself*, and
 no checksum can detect it. `StoreReadOptions::minimum_generation` is a durable
 floor recorded elsewhere by the operator: a store committed below the floor is
-refused with `stale_generation`. The adversarial suite performs exactly this
+refused with `stale_generation`, and so is the creation of a new store in the place of a missing
+one, because a new store begins at generation 1. The adversarial suite performs exactly this
 rollback and shows that the artifact is accepted without a floor and refused with
 one.
 
@@ -515,7 +518,8 @@ closed while the process was down stays closed.
 
 Re-qualifying under the binding the store already records does not commit and does
 not advance the generation. Moving the binding does commit, because the persisted
-binding is itself an authoritative fact.
+binding is itself an authoritative fact. A read-only engine cannot commit, so it
+refuses a moved binding with `read_only`.
 
 A recovered state is one whole committed generation. Recovery never merges, never
 interpolates, and never adopts residue: a staging file left by a process that died
@@ -548,7 +552,8 @@ Ownership is an immutable published snapshot plus a narrow mutation serializatio
 ```
 L1  store writer lock        operating-system level, held for the store's lifetime
 L2  engine mutation mutex    serializes mutations and revalidation
-L3  binding mutex            guards the accepted (epoch, incarnation) pair
+L3  binding mutex            guards the accepted (epoch, incarnation) pair and
+                             the counters `status` reports beside it
 L4  atomic snapshot publish   std::atomic<std::shared_ptr<const CapacityState>>
 ```
 
@@ -566,8 +571,10 @@ The full order is **L1 → L2 → L3 → L4**, with these properties:
   else. There is no reversed nesting anywhere.
 - Emission never happens under a lock. There are no callbacks, no observers, and no
   events in this library, so a lock can never be re-entered through one.
-- There is no shutdown join: there are no worker threads. `close` releases the store
-  and marks the engine closed without waiting on anything.
+- There is no shutdown join: there are no worker threads. `close` marks the engine
+  closed, which refuses every call that has not begun, and releases the store; it
+  waits for nothing but the one mutation that is already committing. Queries that
+  are already running keep the snapshot they hold.
 - Stale authority is refused rather than merged, so a lost race is a typed
   `stale_generation` error, not a corrupted state. Exactly one mutation per
   generation can succeed.
@@ -647,8 +654,9 @@ power-capacity <command> [options]
 | `assess` | Answer the capacity question for one domain. |
 | `evaluate` | Evaluate a proposed load against current authority. |
 
-Every output field is deterministic and can be rendered as `key=value` lines or as
-one JSON object with `--json`. Only `version` does not need `--store`.
+Every output field is deterministic, apart from random identities and the timings
+of a commit, and can be rendered as `key=value` lines or as one JSON object with
+`--json`. Only `version` does not need `--store`.
 
 Mutating commands take `--as-of-tick`, `--expected-generation`, and optionally
 `--epoch`, `--incarnation`, `--expect-source <id>=<gen>`,
@@ -673,7 +681,7 @@ $ power-capacity put-domain --store facility.pcstore --id utility.feed.a \
     --expected-generation 1
 $ power-capacity assess --store facility.pcstore --domain utility.feed.a \
     --as-of-tick 100 --read-only
-allocatable_w=8712000.000
+allocatable_w=8721000.000
 ```
 
 ## Library use
@@ -776,15 +784,16 @@ MSVC. Nothing in this section is extrapolated from a different configuration.
 | Item | Value |
 | --- | --- |
 | Operating system | Windows, x64 |
-| Compiler | Microsoft C/C++ 19.44.35222 (Visual Studio 2022 Build Tools 17.14) |
+| Compiler | Microsoft C/C++ 19.44.35222 (Visual Studio 2022 Build Tools 17.14); GCC 14.2 and Clang 19.1 (MinGW-w64) in `Release` |
 | CMake | 4.3.2 |
 | Generator | Ninja 1.13.2 |
 | Configurations | `Release` and `Debug` |
 
 ### Test suites
 
-15 CTest tests: 11 suites containing 160 individual test cases, 3 examples, and the
-installed-package check. All 15 pass in both `Release` and `Debug`.
+30 CTest tests: 11 suites containing 160 individual test cases, 15 contract suites with
+150 cases, 3 examples, and the installed-package check. All of them pass in both `Release` and
+`Debug`.
 
 | Suite | Cases | Covers |
 | --- | --- | --- |
@@ -800,6 +809,7 @@ installed-package check. All 15 pass in both `Release` and `Debug`.
 | `pc_test_adversarial` | 28 | Cycles, deep containment, re-sealed impossible artifacts, declared-count and section-length attacks, oversized declarations, aggregate overflow, invalid identifiers, path manipulation, symbolic links, rollback, read-only files, batch overlay saturation |
 | `pc_test_cli` | 8 | The tool as a real process: lifecycle, JSON output, typed errors, usage errors, lock conflict, and that a read-only command cannot mutate |
 | `pc_test_downstream_install` | 1 | Out-of-tree `find_package` consumer against an installed prefix |
+| `test_contract_*` | 150 | One suite for each subject of this document and of `docs/artifact-format.md`; `--case suite.name` runs a single case |
 
 The randomized suites use fixed seeds, so a failure reproduces exactly. No test uses
 a timeout of any kind, and no bounded wait can turn a missing fact into a pass. Three
@@ -883,7 +893,7 @@ Defects found and fixed during the hardening phase:
 | Installed package | Out-of-tree `find_package` consumer against a real prefix, through a full lifecycle |
 | Performance | Completed-operation benchmark, synthetic workload, labelled as such |
 
-Not claimed, and not proven here: POSIX behaviour, GCC or Clang behaviour, any
+Not claimed, and not proven here: POSIX behaviour, any
 electrical or hardware behaviour, and any behaviour under a power loss that is not
 also a process death.
 
@@ -951,9 +961,9 @@ algorithm.
 
 - **POSIX is compiled but not exercised.** The POSIX branches for `flock`, `fsync`,
   `rename`, and `posix_spawn` exist and are written to be correct, but they were
-  never built or run on this machine. No POSIX behaviour, including POSIX crash
-  recovery and POSIX writer authority, is claimed. The same applies to GCC and
-  Clang: the warning flags for those compilers are configured but were not run.
+  never run on this machine. No POSIX behaviour, including POSIX crash
+  recovery and POSIX writer authority, is claimed. GCC and Clang were exercised on
+  Windows only.
 - **Directory-entry durability on Windows is not established.** The rename that
   publishes a store is atomic with respect to process death, which is proven. Making
   the *directory entry* durable across an operating-system crash or a power loss

@@ -31,12 +31,18 @@ int main(int argc, char** argv) {
   }
   const std::filesystem::path store_path(argv[1]);
   std::error_code error;
-  std::filesystem::remove_all(store_path.parent_path(), error);
   // Opening a store never creates a directory as a side effect: a missing parent
   // is reported, not conjured. The consumer creates its own working directory.
-  std::filesystem::create_directories(store_path.parent_path(), error);
+  if (!store_path.parent_path().empty()) {
+    std::filesystem::create_directories(store_path.parent_path(), error);
+  }
   if (error) {
     return fail("could not create the consumer working directory: " + error.message());
+  }
+  // The store of an earlier run. Nothing else in the directory is touched.
+  std::filesystem::remove(store_path, error);
+  if (error) {
+    return fail("could not remove the store of an earlier run: " + error.message());
   }
 
   std::cout << "power_capacity_version=" << POWER_CAPACITY_VERSION_STRING << "\n";
@@ -195,7 +201,7 @@ int main(int argc, char** argv) {
     }
     std::cout << "candidate_verdict=" << to_string(evaluation.value().verdict) << "\n";
     if (evaluation.value().verdict != CandidateVerdict::Admissible) {
-      return fail("a 50 MW candidate under a 75 MW headroom must be admissible");
+      return fail("a 50 kW candidate under a 75 kW headroom must be admissible");
     }
     std::cout << "bottleneck=" << evaluation.value().bottleneck->value() << "\n";
 

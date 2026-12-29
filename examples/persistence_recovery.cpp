@@ -44,17 +44,22 @@ int main(int argc, char** argv) {
   using namespace power_capacity;
 
   const std::filesystem::path store =
-      argc > 1 ? std::filesystem::path(argv[1]) / "facility.pcstore"
-               : std::filesystem::path("example-store") / "facility.pcstore";
+      argc > 1 ? std::filesystem::path(argv[1]) / "example.pcstore"
+               : std::filesystem::path("example-store") / "example.pcstore";
   std::error_code error;
-  std::filesystem::remove_all(store.parent_path(), error);
   // The library deliberately does not create directories as a side effect of
   // opening a store: a missing directory is reported as not found rather than
   // conjured. The operator creates it.
   std::filesystem::create_directories(store.parent_path(), error);
   if (error) {
-    std::cerr << "could not create " << store.parent_path().string() << ": " << error.message()
-              << "\n";
+    std::cerr << "could not create " << path_to_utf8(store.parent_path()) << ": "
+              << error.message() << "\n";
+    return 1;
+  }
+  // An earlier run left its store here. Nothing else in the directory is touched.
+  std::filesystem::remove(store, error);
+  if (error) {
+    std::cerr << "could not remove " << path_to_utf8(store) << ": " << error.message() << "\n";
     return 1;
   }
 
@@ -129,6 +134,10 @@ int main(int argc, char** argv) {
     query.as_of = Tick(500);
     const auto before = engine.value()->assess(query);
     std::cout << "assess before revalidation : " << before.status().to_string() << "\n";
+    if (before.ok()) {
+      std::cerr << "recovered state answered before it was revalidated\n";
+      return 1;
+    }
 
     RevalidationRequest request;
     request.as_of = Tick(500);
@@ -175,6 +184,9 @@ int main(int argc, char** argv) {
   // --- integrity verification of the on-disk artifact ----------------------
   const Status verified = CapacityStore::verify_file(store);
   std::cout << "\nverify store        : " << verified.to_string() << "\n";
+  if (!verified.ok()) {
+    return 1;
+  }
   const auto reopened = CapacityStore::read_file(store, StoreReadOptions{.expected_store_identity = identity});
   if (!reopened.ok()) {
     std::cerr << "read failed: " << reopened.status().to_string() << "\n";

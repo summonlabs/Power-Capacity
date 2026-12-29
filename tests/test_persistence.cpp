@@ -194,7 +194,7 @@ PC_TEST(persistence, each_header_field_is_checked) {
   const auto flip = [&](std::size_t offset, std::byte value, StatusCode expected,
                         const char* label) {
     std::vector<std::byte> bytes = original;
-    bytes[offset] = value;
+    bytes[offset] = bytes[offset] == value ? value ^ std::byte{1} : value;
     const std::filesystem::path broken = directory.file("field.pcstore");
     write_bytes(broken, bytes);
     const Status status = CapacityStore::verify_file(broken);
@@ -296,6 +296,7 @@ PC_TEST(persistence, a_swapped_store_is_refused_by_identity) {
 
   // The second store is copied over the first path: a swap, not a corruption.
   std::error_code error;
+  std::filesystem::remove(first, error);
   std::filesystem::copy_file(second, first, std::filesystem::copy_options::overwrite_existing,
                              error);
   PC_CHECK(!error);

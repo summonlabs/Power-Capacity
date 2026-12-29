@@ -4,6 +4,8 @@
 #include <random>
 #include <string>
 
+#include "detail/validate.hpp"
+
 namespace power_capacity {
 namespace {
 
@@ -32,6 +34,47 @@ int hex_value(char character) noexcept {
   return -1;
 }
 
+/// Well-formed UTF-8 as the Unicode standard defines it (table 3-7): no overlong form, no
+/// surrogate, nothing above U+10FFFF, no sequence that is cut short.
+bool is_utf8(std::string_view text) noexcept {
+  std::size_t index = 0;
+  while (index < text.size()) {
+    const auto lead = static_cast<unsigned char>(text[index]);
+    ++index;
+    if (lead < 0x80) {
+      continue;
+    }
+    std::size_t following = 0;
+    unsigned char lowest = 0x80;
+    unsigned char highest = 0xBF;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+      following = 1;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+      following = 2;
+      lowest = lead == 0xE0 ? 0xA0 : 0x80;
+      highest = lead == 0xED ? 0x9F : 0xBF;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+      following = 3;
+      lowest = lead == 0xF0 ? 0x90 : 0x80;
+      highest = lead == 0xF4 ? 0x8F : 0xBF;
+    } else {
+      return false;
+    }
+    if (text.size() - index < following) {
+      return false;
+    }
+    for (; following > 0; --following, ++index) {
+      const auto byte = static_cast<unsigned char>(text[index]);
+      if (byte < lowest || byte > highest) {
+        return false;
+      }
+      lowest = 0x80;
+      highest = 0xBF;
+    }
+  }
+  return true;
+}
+
 char hex_digit(unsigned value) noexcept {
   return static_cast<char>(value < 10 ? ('0' + value) : ('a' + (value - 10)));
 }
@@ -57,7 +100,7 @@ Status validate_identifier(std::string_view text, std::size_t max_bytes) {
   return Status::success();
 }
 
-Status validate_label(std::string_view text, std::size_t max_bytes) {
+Status detail::validate_stored_label(std::string_view text, std::size_t max_bytes) {
   if (text.size() > max_bytes) {
     return Status::error(StatusCode::LimitExceeded,
                          "label is " + std::to_string(text.size()) + " bytes, limit is " +
@@ -68,6 +111,17 @@ Status validate_label(std::string_view text, std::size_t max_bytes) {
     if (byte == 0 || byte < 0x20 || byte == 0x7F) {
       return Status::error(StatusCode::InvalidArgument, "label contains a NUL or control byte");
     }
+  }
+  return Status::success();
+}
+
+Status validate_label(std::string_view text, std::size_t max_bytes) {
+  const Status status = detail::validate_stored_label(text, max_bytes);
+  if (!status.ok()) {
+    return status;
+  }
+  if (!is_utf8(text)) {
+    return Status::error(StatusCode::InvalidArgument, "label is not valid UTF-8");
   }
   return Status::success();
 }
@@ -131,12 +185,15 @@ std::string BasicFingerprint<Family>::to_hex() const {
 template <FingerprintFamily Family>
 BasicFingerprint<Family> BasicFingerprint<Family>::generate() {
   std::random_device device;
-  std::mt19937_64 generator(static_cast<std::uint64_t>(device()) ^
-                            (static_cast<std::uint64_t>(device()) << 17));
-  std::uniform_int_distribution<std::uint64_t> distribution;
+  // Every bit is drawn from the entropy source itself: an engine seeded from two words can
+  // produce only as many identities as it has seeds, far fewer than 128 bits hold.
+  const auto word = [&device]() {
+    const std::uint64_t upper = static_cast<std::uint64_t>(device()) << 32;
+    return upper | static_cast<std::uint64_t>(device());
+  };
   for (int attempt = 0; attempt < 8; ++attempt) {
-    const std::uint64_t high = distribution(generator);
-    const std::uint64_t low = distribution(generator);
+    const std::uint64_t high = word();
+    const std::uint64_t low = word();
     if (high != 0 || low != 0) {
       BasicFingerprint fingerprint;
       fingerprint.high_ = high;

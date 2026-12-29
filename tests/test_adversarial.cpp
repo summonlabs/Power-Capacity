@@ -7,6 +7,7 @@
 // perfect and whose contents are impossible, and require the reader to refuse
 // them anyway.
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -34,15 +35,6 @@ namespace {
 
 constexpr std::size_t kHeaderBytes = 72;
 constexpr std::size_t kFooterBytes = 16;
-
-std::uint32_t read_u32(const std::vector<std::byte>& bytes, std::size_t offset) {
-  std::uint32_t value = 0;
-  for (int index = 0; index < 4; ++index) {
-    value |= static_cast<std::uint32_t>(bytes[offset + static_cast<std::size_t>(index)])
-             << (8 * index);
-  }
-  return value;
-}
 
 std::uint64_t read_u64(const std::vector<std::byte>& bytes, std::size_t offset) {
   std::uint64_t value = 0;
@@ -595,6 +587,7 @@ PC_TEST(adversarial, an_older_but_valid_copy_of_a_store_is_refused_by_a_generati
     facility.add_domain(DomainBuilder("pdu.a").nominal_watts(1000).usable_watts(1000));
     early = facility.generation();
     std::error_code error;
+    std::filesystem::remove(snapshot, error);
     std::filesystem::copy_file(store, snapshot, std::filesystem::copy_options::overwrite_existing,
                                error);
     PC_CHECK(!error);
@@ -605,6 +598,7 @@ PC_TEST(adversarial, an_older_but_valid_copy_of_a_store_is_refused_by_a_generati
 
   // The rollback: an earlier, internally perfect artifact is restored.
   std::error_code error;
+  std::filesystem::remove(store, error);
   std::filesystem::copy_file(snapshot, store, std::filesystem::copy_options::overwrite_existing,
                              error);
   PC_CHECK(!error);

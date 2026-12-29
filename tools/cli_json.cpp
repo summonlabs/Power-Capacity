@@ -1,5 +1,6 @@
 #include "cli_json.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <string>
 
@@ -24,6 +25,57 @@ std::string format_milliwatts(std::int64_t milliwatts) {
     text.push_back(static_cast<char>('0' + ((fraction / divisor) % 10ULL)));
   }
   return text;
+}
+
+/// Length of the well-formed UTF-8 sequence at the start of `text`, or zero.
+std::size_t utf8_sequence_length(std::string_view text) {
+  const auto byte = [text](std::size_t index) -> unsigned {
+    return index < text.size() ? static_cast<unsigned char>(text[index]) : 0U;
+  };
+  const unsigned lead = byte(0);
+  std::size_t length = 0;
+  unsigned lowest = 0x80;
+  unsigned highest = 0xBF;
+  if (lead < 0x80) {
+    return 1;
+  }
+  if (lead >= 0xC2 && lead <= 0xDF) {
+    length = 2;
+  } else if (lead >= 0xE0 && lead <= 0xEF) {
+    length = 3;
+    lowest = lead == 0xE0 ? 0xA0U : 0x80U;
+    highest = lead == 0xED ? 0x9FU : 0xBFU;
+  } else if (lead >= 0xF0 && lead <= 0xF4) {
+    length = 4;
+    lowest = lead == 0xF0 ? 0x90U : 0x80U;
+    highest = lead == 0xF4 ? 0x8FU : 0xBFU;
+  } else {
+    return 0;
+  }
+  if (byte(1) < lowest || byte(1) > highest) {
+    return 0;
+  }
+  for (std::size_t index = 2; index < length; ++index) {
+    if (byte(index) < 0x80 || byte(index) > 0xBF) {
+      return 0;
+    }
+  }
+  return length;
+}
+
+/// A value as it stands in a `key=value` line. Control bytes are written the way
+/// JSON writes them, so a value can never end its line and begin another field.
+std::string line_value(std::string_view value) {
+  std::string output;
+  output.reserve(value.size());
+  for (const char character : value) {
+    if (static_cast<unsigned char>(character) < 0x20) {
+      output += json_escape(std::string_view(&character, 1));
+    } else {
+      output.push_back(character);
+    }
+  }
+  return output;
 }
 
 }  // namespace
@@ -65,7 +117,7 @@ std::string Report::render_text() const {
   for (const Field& field : fields_) {
     output += field.name;
     output.push_back('=');
-    output += field.value;
+    output += line_value(field.value);
     output.push_back('\n');
   }
   return output;
@@ -99,8 +151,22 @@ std::string Report::render_json() const {
 std::string json_escape(std::string_view value) {
   std::string output;
   output.reserve(value.size() + 8);
-  for (const char character : value) {
+  for (std::size_t index = 0; index < value.size();) {
+    const char character = value[index];
     const auto byte = static_cast<unsigned char>(character);
+    if (byte >= 0x80) {
+      // JSON text is UTF-8: a byte that is not becomes the replacement character.
+      const std::size_t length = utf8_sequence_length(value.substr(index));
+      if (length == 0) {
+        output += "\\ufffd";
+        ++index;
+      } else {
+        output += value.substr(index, length);
+        index += length;
+      }
+      continue;
+    }
+    ++index;
     switch (character) {
       case '"':
         output += "\\\"";

@@ -129,9 +129,10 @@ struct EvaluationContext {
 ///
 /// Concurrency: the engine holds an immutable state snapshot behind an atomic
 /// pointer. Queries read the published snapshot without taking any lock.
-/// Mutations serialize on a single mutation mutex, which is acquired before the
-/// store's file lock and never while a file lock is held. See the concurrency
-/// section of the README for the full lock order.
+/// Mutations serialize on a single mutation mutex. The store's file lock is
+/// acquired once, before the engine exists, and held until `close`. `close` may be
+/// called while other threads are inside a call. See the concurrency section of the
+/// README for the full lock order.
 class CapacityEngine {
  public:
   CapacityEngine() = default;
@@ -149,7 +150,8 @@ class CapacityEngine {
   /// query. The call commits a new generation only when the authority binding
   /// changes; evidence freshness is never persisted, so recovered state is always
   /// re-qualified against the instant supplied here rather than inheriting the
-  /// freshness it had when it was written.
+  /// freshness it had when it was written. A read-only engine cannot record a
+  /// changed binding and refuses it with `ReadOnly`.
   Result<RevalidationReport> revalidate_recovered_state(const RevalidationRequest& request);
 
   // -- mutations ------------------------------------------------------------
@@ -165,7 +167,8 @@ class CapacityEngine {
   Result<CommitResult> erase_group(const GroupId& id, const MutationContext& context);
 
   /// Records that a source advanced to a new generation without changing the
-  /// capacity model. The caller must have read the previous generation.
+  /// capacity model. The caller must have read the previous generation, so the
+  /// source must appear in `expected_source_generations`.
   Result<CommitResult> advance_source_generation(const SourceId& source, Generation next,
                                                  const MutationContext& context);
 

@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <share.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #else
 #include <fcntl.h>
@@ -84,9 +85,17 @@ Result<ExclusiveFileLock> ExclusiveFileLock::acquire(const std::filesystem::path
 #if defined(_WIN32)
   int descriptor = -1;
   const errno_t open_error = _wsopen_s(&descriptor, path.wstring().c_str(),
-                                       _O_CREAT | _O_RDWR | _O_BINARY, _SH_DENYRW,
+                                       // A program started meanwhile must not keep the lock.
+                                       _O_CREAT | _O_RDWR | _O_BINARY | _O_NOINHERIT, _SH_DENYRW,
                                        _S_IREAD | _S_IWRITE);
   if (open_error != 0 || descriptor < 0) {
+    // Only a holder of the lock refuses to share the file. A file or a folder this process may
+    // not write to is not somebody else's authority.
+    const unsigned long system_error = _doserrno;
+    if (system_error == 5) {  // ERROR_ACCESS_DENIED
+      return Status::error(StatusCode::PermissionDenied,
+                           "no permission to open the lock file '" + path_utf8(path) + "'");
+    }
     if (open_error == EACCES || open_error == EPERM) {
       return Status::error(StatusCode::LockConflict,
                            "another process holds writer authority for '" + path_utf8(path) + "'");

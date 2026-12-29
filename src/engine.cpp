@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,12 +68,14 @@ AssessmentToken DomainAssessment::token() const {
 
 struct CapacityEngine::Impl {
   mutable std::mutex mutation_mutex;
-  /// Guards the accepted authority binding. Lock order: `mutation_mutex` is
-  /// always acquired before `binding_mutex`, and `binding_mutex` is never held
-  /// while taking any other lock.
+  /// Guards the accepted authority binding and what `status` reports beside it.
+  /// Lock order: `mutation_mutex` is always acquired before `binding_mutex`, and
+  /// `binding_mutex` is never held while taking any other lock.
   mutable std::mutex binding_mutex;
   Epoch bound_epoch;
   Incarnation bound_incarnation;
+  Tick qualified_at;
+  StoreInfo store_info;
 
   std::atomic<std::shared_ptr<const CapacityState>> published;
   std::atomic<EngineLifecycle> lifecycle{EngineLifecycle::RecoveredPendingRevalidation};
@@ -80,13 +83,25 @@ struct CapacityEngine::Impl {
   std::shared_ptr<CapacityStore> store;
   EngineOptions options;
   SessionId session;
-  Tick qualified_at;
   std::uint64_t local_attempt = 0;
 
-  void bind(Epoch epoch, Incarnation incarnation) {
+  /// Publishes a committed state together with the binding it carries, so that no
+  /// observer combines the binding of one generation with the model of another.
+  /// `qualified` states the instant at which the engine was qualified by it.
+  void publish(const std::shared_ptr<const CapacityState>& state, std::optional<Tick> qualified) {
     const std::lock_guard<std::mutex> guard(binding_mutex);
-    bound_epoch = epoch;
-    bound_incarnation = incarnation;
+    bound_epoch = state->epoch();
+    bound_incarnation = state->incarnation();
+    if (store) {
+      store_info = store->info();
+    }
+    published.store(state);
+    if (qualified.has_value()) {
+      qualified_at = *qualified;
+      // `close` does not wait for this mutex: a closed engine stays closed.
+      EngineLifecycle pending = EngineLifecycle::RecoveredPendingRevalidation;
+      lifecycle.compare_exchange_strong(pending, EngineLifecycle::Current);
+    }
   }
 
   EngineLifecycle current_lifecycle() const noexcept { return lifecycle.load(); }
@@ -107,6 +122,13 @@ struct CapacityEngine::Impl {
     return ReasonCode::Ok;
   }
 
+  static StatusCode evidence_cause(EvidenceState state) noexcept {
+    if (state == EvidenceState::NotYetValid) {
+      return StatusCode::Indeterminate;
+    }
+    return state == EvidenceState::Missing ? StatusCode::EvidenceMissing : StatusCode::EvidenceStale;
+  }
+
   static bool unavailable_reason(ReasonCode reason) noexcept {
     switch (reason) {
       case ReasonCode::DomainUnavailableMaintenance:
@@ -119,16 +141,60 @@ struct CapacityEngine::Impl {
     }
   }
 
+  /// What the accepted candidates of one batch add to the published state.
+  struct BatchOverlay {
+    struct Added {
+      Power committed{};
+      Power protected_load{};
+    };
+    struct Group {
+      /// The first member whose evidence is not current, when there is one.
+      std::optional<DomainId> unproven_member;
+      EvidenceState evidence = EvidenceState::Current;
+      /// The survivable capacity with the accepted protected load of every member.
+      Power survivable{};
+      /// Accepted committed load below any member.
+      Power committed{};
+    };
+    /// Rolled up: an accepted load is added at its domain and at every ancestor.
+    std::map<DomainId, Added> domains;
+    std::map<GroupId, Group> groups;
+  };
+
+  /// The binding constraint of one path.
+  struct PathLimit {
+    Power headroom{};
+    std::size_t index = 0;
+    bool group_limited = false;
+  };
+
+  static BatchOverlay::Group& overlay_group(const CapacityState& state, const GroupId& id,
+                                            Tick as_of, BatchOverlay& overlay);
+  static PathLimit limit_of_path(const CapacityState& state, const std::vector<DomainId>& path,
+                                 LoadClass load_class, const BatchOverlay& overlay);
+  static void accept(const CapacityState& state, const std::vector<DomainId>& path,
+                     const CandidateLoad& candidate, BatchOverlay& overlay);
+
   DomainAssessment assess_domain(const CapacityState& state, const DomainId& id, Tick as_of,
                                  Epoch epoch, Incarnation incarnation) const;
   CandidateEvaluation evaluate_one(const CapacityState& state, const CandidateLoad& candidate,
-                                   Tick as_of, std::map<DomainId, Power>& extra) const;
+                                   Tick as_of, BatchOverlay& overlay) const;
 
   template <typename Fn>
   Result<CommitResult> apply(const MutationContext& context, Fn&& mutate);
 };
 
 namespace {
+
+/// The generation after `current`. A generation never wraps back to zero.
+Result<Generation> next_generation(Generation current) {
+  if (current.value() == std::numeric_limits<std::uint64_t>::max()) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "generation " + std::to_string(current.value()) +
+                             " is the last one; no further mutation can be committed");
+  }
+  return Generation(current.value() + 1);
+}
 
 void update_digest(detail::Digest64& digest, const CapacityDerivation& derivation) {
   digest.update_i64(derivation.nominal.milliwatts());
@@ -159,6 +225,7 @@ std::uint64_t compute_digest(const CapacityState& state, const DomainAssessment&
   digest.update_i64(assessment.as_of.value());
   digest.update_bool(assessment.known);
   digest.update_u64(static_cast<std::uint64_t>(assessment.reason));
+  digest.update_u64(assessment.depth);
   if (assessment.derivation.has_value()) {
     update_digest(digest, *assessment.derivation);
   }
@@ -192,6 +259,10 @@ std::uint64_t compute_digest(const CapacityState& state, const DomainAssessment&
     if (node.redundancy_group.has_value()) {
       digest.update_text(node.redundancy_group->value());
     }
+    digest.update_bool(node.group_effective_headroom.has_value());
+    if (node.group_effective_headroom.has_value()) {
+      digest.update_i64(node.group_effective_headroom->milliwatts());
+    }
     digest.update_i64(node.effective_headroom.milliwatts());
   }
   digest.update_u64(static_cast<std::uint64_t>(assessment.evidence.size()));
@@ -201,6 +272,7 @@ std::uint64_t compute_digest(const CapacityState& state, const DomainAssessment&
     digest.update_i64(evidence.observed_at.value());
     digest.update_i64(evidence.valid_until.value());
     digest.update_u64(evidence.revision.value());
+    digest.update_u64(evidence.source_generation.value());
   }
   return digest.value();
 }
@@ -243,6 +315,24 @@ DomainAssessment CapacityEngine::Impl::assess_domain(const CapacityState& state,
       return assessment;
     }
     assessment.evidence.push_back(*node_domain->evidence);
+  }
+  // The headroom of a group is derived from the declarations of all its members, so a
+  // member beside the path that cannot justify them leaves the answer unknown as well.
+  for (const DomainId& node : path) {
+    const std::optional<GroupId> group_id = state.group_of(node);
+    if (!group_id.has_value() || state.group_evidence_is_current(*group_id, as_of)) {
+      continue;
+    }
+    for (const DomainId& member : state.find_group(*group_id)->members) {
+      const EvidenceState evidence_state =
+          evaluate_evidence(state.find_domain(member)->evidence, as_of);
+      if (evidence_state != EvidenceState::Current) {
+        assessment.known = false;
+        assessment.reason = evidence_reason(evidence_state);
+        assessment.digest = compute_digest(state, assessment);
+        return assessment;
+      }
+    }
   }
 
   bool path_degraded = false;
@@ -296,9 +386,130 @@ DomainAssessment CapacityEngine::Impl::assess_domain(const CapacityState& state,
   return assessment;
 }
 
+CapacityEngine::Impl::BatchOverlay::Group& CapacityEngine::Impl::overlay_group(
+    const CapacityState& state, const GroupId& id, Tick as_of, BatchOverlay& overlay) {
+  const auto found = overlay.groups.find(id);
+  if (found != overlay.groups.end()) {
+    return found->second;
+  }
+  BatchOverlay::Group group;
+  group.survivable = state.group_derivation_of(id)->survivable_capacity;
+  if (state.group_evidence_is_current(id, as_of)) {
+    return overlay.groups.emplace(id, std::move(group)).first->second;
+  }
+  for (const DomainId& member : state.find_group(id)->members) {
+    const EvidenceState evidence_state =
+        evaluate_evidence(state.find_domain(member)->evidence, as_of);
+    if (evidence_state != EvidenceState::Current) {
+      group.unproven_member = member;
+      group.evidence = evidence_state;
+      break;
+    }
+  }
+  return overlay.groups.emplace(id, std::move(group)).first->second;
+}
+
+CapacityEngine::Impl::PathLimit CapacityEngine::Impl::limit_of_path(
+    const CapacityState& state, const std::vector<DomainId>& path, LoadClass load_class,
+    const BatchOverlay& overlay) {
+  PathLimit lowest;
+  for (std::size_t index = 0; index < path.size(); ++index) {
+    const DomainId& node = path[index];
+    BatchOverlay::Added added;
+    const auto added_at_node = overlay.domains.find(node);
+    if (added_at_node != overlay.domains.end()) {
+      added = added_at_node->second;
+    }
+    Power effective = state.derivation_of(node)->allocatable_headroom;
+    effective = subtract_power_clamped(effective, added.committed).value;
+    effective = subtract_power_clamped(effective, added.protected_load).value;
+    // No rollup may pass the aggregate bound: a load beyond it can never be committed. With
+    // the default bounds a capacity is always the tighter limit.
+    const bool is_protected = load_class == LoadClass::Protected;
+    Power room(state.limits().max_aggregate_milliwatts);
+    room = subtract_power_clamped(room, is_protected ? state.rolled_up_protected_of(node)
+                                                     : state.rolled_up_committed_of(node))
+               .value;
+    room = subtract_power_clamped(room, is_protected ? added.protected_load : added.committed).value;
+    effective = min_power(effective, room);
+    bool group_limited = false;
+    const std::optional<GroupId> group_id = state.group_of(node);
+    if (group_id.has_value()) {
+      // The load below every member counts, not only the load on this path. The common
+      // ancestors of the members lie on this path and are compared as nodes of it.
+      const GroupDerivation* group = state.group_derivation_of(*group_id);
+      Power survivable = group->survivable_capacity;
+      Power committed(0);
+      const auto overlaid = overlay.groups.find(*group_id);
+      if (overlaid != overlay.groups.end()) {
+        survivable = overlaid->second.survivable;
+        committed = overlaid->second.committed;
+      }
+      Power group_headroom = subtract_power_clamped(survivable, group->group_load).value;
+      group_headroom = subtract_power_clamped(group_headroom, committed).value;
+      if (group_headroom < effective) {
+        effective = group_headroom;
+        group_limited = true;
+      }
+    }
+    if (index == 0 || effective <= lowest.headroom) {
+      lowest.headroom = effective;
+      lowest.index = index;
+      lowest.group_limited = group_limited;
+    }
+  }
+  return lowest;
+}
+
+void CapacityEngine::Impl::accept(const CapacityState& state, const std::vector<DomainId>& path,
+                                  const CandidateLoad& candidate, BatchOverlay& overlay) {
+  // The candidate fits at every node, so no sum below exceeds the capacity it was held
+  // against and none can overflow.
+  const bool is_protected = candidate.load_class == LoadClass::Protected;
+  const auto add = [&candidate](Power& accumulated) {
+    accumulated = Power(accumulated.milliwatts() + candidate.load.milliwatts());
+  };
+  for (const DomainId& node : path) {
+    BatchOverlay::Added& added = overlay.domains[node];
+    add(is_protected ? added.protected_load : added.committed);
+  }
+  for (const DomainId& node : path) {
+    const std::optional<GroupId> group_id = state.group_of(node);
+    if (!group_id.has_value()) {
+      continue;
+    }
+    BatchOverlay::Group& overlaid = overlay.groups[*group_id];
+    if (!is_protected) {
+      add(overlaid.committed);
+      continue;
+    }
+    // Protected load lowers what its member can carry, so the group loses only what the
+    // arithmetic over all members says it loses.
+    const RedundancyGroup* group = state.find_group(*group_id);
+    std::vector<GroupMemberView> members;
+    members.reserve(group->members.size());
+    for (const DomainId& member : group->members) {
+      const CapacityDerivation* derivation = state.derivation_of(member);
+      GroupMemberView view;
+      view.domain = member;
+      view.carryable = derivation->carryable_capacity;
+      view.committed = derivation->committed_load;
+      view.unavailable = state.find_domain(member)->state == OperationalState::Unavailable;
+      view.degraded = derivation->degraded;
+      const auto added = overlay.domains.find(member);
+      if (added != overlay.domains.end()) {
+        view.carryable = subtract_power_clamped(view.carryable, added->second.protected_load).value;
+      }
+      members.push_back(std::move(view));
+    }
+    const Result<GroupDerivation> derived = derive_group_capacity(*group, members, state.limits());
+    overlaid.survivable = derived.ok() ? derived.value().survivable_capacity : Power(0);
+  }
+}
+
 CandidateEvaluation CapacityEngine::Impl::evaluate_one(const CapacityState& state,
                                                        const CandidateLoad& candidate, Tick as_of,
-                                                       std::map<DomainId, Power>& extra) const {
+                                                       BatchOverlay& overlay) const {
   CandidateEvaluation evaluation;
   evaluation.id = candidate.id;
   evaluation.domain = candidate.domain;
@@ -329,13 +540,31 @@ CandidateEvaluation CapacityEngine::Impl::evaluate_one(const CapacityState& stat
     if (evidence_state != EvidenceState::Current) {
       evaluation.verdict = CandidateVerdict::Indeterminate;
       evaluation.reason = evidence_reason(evidence_state);
-      evaluation.cause = evidence_state == EvidenceState::NotYetValid
-                             ? StatusCode::Indeterminate
-                             : (evidence_state == EvidenceState::Missing ? StatusCode::EvidenceMissing
-                                                                        : StatusCode::EvidenceStale);
+      evaluation.cause = evidence_cause(evidence_state);
       evaluation.bottleneck = node;
       evaluation.explanation = "domain '" + node.value() + "' evidence is " +
                                to_string(evidence_state) + " at instant " +
+                               std::to_string(as_of.value());
+      return evaluation;
+    }
+  }
+  // The headroom of a group rests on the evidence of every member, also of the members
+  // beside this path.
+  for (const DomainId& node : path) {
+    const std::optional<GroupId> group_id = state.group_of(node);
+    if (!group_id.has_value()) {
+      continue;
+    }
+    const BatchOverlay::Group& group = overlay_group(state, *group_id, as_of, overlay);
+    if (group.unproven_member.has_value()) {
+      evaluation.verdict = CandidateVerdict::Indeterminate;
+      evaluation.reason = evidence_reason(group.evidence);
+      evaluation.cause = evidence_cause(group.evidence);
+      evaluation.bottleneck = node;
+      evaluation.redundancy_limited = true;
+      evaluation.explanation = "redundancy group '" + group_id->value() + "' member '" +
+                               group.unproven_member->value() + "' evidence is " +
+                               to_string(group.evidence) + " at instant " +
                                std::to_string(as_of.value());
       return evaluation;
     }
@@ -380,45 +609,10 @@ CandidateEvaluation CapacityEngine::Impl::evaluate_one(const CapacityState& stat
     }
   }
 
-  Power lowest = Power(0);
-  DomainId lowest_node;
-  std::size_t lowest_index = 0;
-  bool lowest_is_group = false;
-  bool have_lowest = false;
-
-  for (std::size_t index = 0; index < path.size(); ++index) {
-    const DomainId& node = path[index];
-    Power own = state.derivation_of(node)->allocatable_headroom;
-    const auto extra_at_node = extra.find(node);
-    if (extra_at_node != extra.end()) {
-      own = subtract_power_clamped(own, extra_at_node->second).value;
-    }
-    Power effective = own;
-    bool group_limited = false;
-    const std::optional<GroupId> group_id = state.group_of(node);
-    if (group_id.has_value()) {
-      Power group_headroom = state.group_derivation_of(*group_id)->effective_headroom;
-      // A domain belongs to at most one group and group members are pairwise
-      // independent, so at most one member of a group can lie on this path. The
-      // group's headroom therefore falls by exactly the extra load attributed to
-      // that member, and never twice for one load.
-      if (extra_at_node != extra.end()) {
-        group_headroom = subtract_power_clamped(group_headroom, extra_at_node->second).value;
-      }
-      if (group_headroom < effective) {
-        effective = group_headroom;
-        group_limited = true;
-      }
-    }
-    if (!have_lowest || effective < lowest || (effective == lowest && index > lowest_index)) {
-      lowest = effective;
-      lowest_node = node;
-      lowest_index = index;
-      lowest_is_group = group_limited;
-      have_lowest = true;
-    }
-  }
-
+  const PathLimit limit = limit_of_path(state, path, candidate.load_class, overlay);
+  const Power lowest = limit.headroom;
+  const DomainId& lowest_node = path[limit.index];
+  const bool lowest_is_group = limit.group_limited;
   evaluation.bottleneck = lowest_node;
   evaluation.redundancy_limited = lowest_is_group;
 
@@ -434,21 +628,13 @@ CandidateEvaluation CapacityEngine::Impl::evaluate_one(const CapacityState& stat
     return evaluation;
   }
 
-  for (const DomainId& node : path) {
-    auto& accumulated = extra[node];
-    const Result<Power> total = add_power(accumulated, candidate.load);
-    if (!total.ok() || total.value().milliwatts() > options.limits.max_aggregate_milliwatts) {
-      // Saturate the overlay so that every later candidate in the batch is
-      // refused rather than evaluated against an unrepresentable projection.
-      accumulated = Power(options.limits.max_aggregate_milliwatts);
-    } else {
-      accumulated = total.value();
-    }
-  }
+  // The candidate is applied to the overlay only now that it fits, so a refused candidate
+  // consumes nothing.
+  accept(state, path, candidate, overlay);
 
   evaluation.verdict = CandidateVerdict::Admissible;
   evaluation.remaining_at_bottleneck =
-      subtract_power_clamped(lowest, candidate.load).value;
+      limit_of_path(state, path, candidate.load_class, overlay).headroom;
   if (path_degraded) {
     evaluation.reason = ReasonCode::PathContainsDegradedDomain;
   } else if (lowest_node != candidate.domain) {
@@ -566,13 +752,18 @@ Result<CommitResult> CapacityEngine::Impl::apply(const MutationContext& context,
     }
   }
 
+  const Result<Generation> next = next_generation(snapshot->generation());
+  if (!next.ok()) {
+    return next.status();
+  }
+
   CapacityContent content = snapshot->content();
   const Status mutated = mutate(content);
   if (!mutated.ok()) {
     return mutated;
   }
 
-  content.generation = Generation(snapshot->generation().value() + 1);
+  content.generation = next.value();
   // The recorded instant is monotonic: an older caller instant never moves the
   // audit trail backwards.
   if (context.as_of.value() > snapshot->updated_at().value()) {
@@ -611,7 +802,7 @@ Result<CommitResult> CapacityEngine::Impl::apply(const MutationContext& context,
   }
   // The engine publishes only after the durable commit succeeded, so the
   // in-memory state never runs ahead of the store.
-  published.store(built.value());
+  publish(built.value(), std::nullopt);
   return result;
 }
 
@@ -622,7 +813,9 @@ Result<std::unique_ptr<CapacityEngine>> CapacityEngine::open(const EngineOptions
   impl->options = options;
   impl->session = SessionId::generate();
 
-  bool created = false;
+  // Only state recovered from an existing store needs qualification. A store
+  // this engine just created, and an in-memory engine, have no recovered
+  // evidence to revalidate and are published as current.
   if (options.store_path.has_value()) {
     StoreOpenOptions store_options;
     store_options.path = *options.store_path;
@@ -641,7 +834,7 @@ Result<std::unique_ptr<CapacityEngine>> CapacityEngine::open(const EngineOptions
       return store.status();
     }
     impl->store = store.value();
-    created = store.value()->info().created;
+    const bool created = store.value()->info().created;
 
     // The store already read and described one exact snapshot; reusing it means the
     // published state and the store metadata can never disagree about the generation.
@@ -650,9 +843,8 @@ Result<std::unique_ptr<CapacityEngine>> CapacityEngine::open(const EngineOptions
       return Status::error(StatusCode::InvariantViolation,
                            "store reported success without reading a state");
     }
-    impl->published.store(state);
-    impl->bind(state->epoch(), state->incarnation());
-    impl->qualified_at = state->last_revalidated_at();
+    impl->publish(state, created ? std::optional<Tick>(state->last_revalidated_at())
+                                 : std::nullopt);
   } else {
     CapacityContent content;
     content.store_identity = StoreIdentity::generate();
@@ -667,17 +859,8 @@ Result<std::unique_ptr<CapacityEngine>> CapacityEngine::open(const EngineOptions
     if (!state.ok()) {
       return state.status();
     }
-    impl->published.store(state.value());
-    impl->bind(options.epoch, options.incarnation);
-    impl->qualified_at = options.initial_tick;
-    created = true;
+    impl->publish(state.value(), options.initial_tick);
   }
-
-  // Only state recovered from an existing store needs qualification. A store
-  // this engine just created, and an in-memory engine, have no recovered
-  // evidence to revalidate.
-  impl->lifecycle.store(created ? EngineLifecycle::Current
-                                : EngineLifecycle::RecoveredPendingRevalidation);
 
   auto engine = std::unique_ptr<CapacityEngine>(new CapacityEngine());
   engine->impl_ = std::move(impl);
@@ -693,27 +876,25 @@ Result<EngineStatus> CapacityEngine::status() const {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
   EngineStatus status;
-  status.lifecycle = impl_->current_lifecycle();
-  status.durable = impl_->store != nullptr;
+  status.durable = impl_->options.store_path.has_value();
   status.read_only = impl_->options.read_only;
   status.session = impl_->session;
-  {
-    const std::lock_guard<std::mutex> guard(impl_->binding_mutex);
-    status.epoch = impl_->bound_epoch;
-    status.incarnation = impl_->bound_incarnation;
-  }
-  status.qualified_at = impl_->qualified_at;
-  if (impl_->store) {
-    status.store = impl_->store->info();
-  }
+  // Everything a commit moves is read at one moment.
+  const std::lock_guard<std::mutex> guard(impl_->binding_mutex);
+  status.lifecycle = impl_->current_lifecycle();
   const std::shared_ptr<const CapacityState> snapshot = impl_->snapshot();
-  if (snapshot) {
-    status.domain_count = snapshot->domain_count();
-    status.load_count = snapshot->load_count();
-    status.group_count = snapshot->group_count();
-    status.source_count = snapshot->source_count();
-    status.applied_operation_count = snapshot->applied_operations().size();
+  if (status.lifecycle == EngineLifecycle::Closed || !snapshot) {
+    return Status::error(StatusCode::Closed, "engine is closed");
   }
+  status.epoch = impl_->bound_epoch;
+  status.incarnation = impl_->bound_incarnation;
+  status.qualified_at = impl_->qualified_at;
+  status.store = impl_->store_info;
+  status.domain_count = snapshot->domain_count();
+  status.load_count = snapshot->load_count();
+  status.group_count = snapshot->group_count();
+  status.source_count = snapshot->source_count();
+  status.applied_operation_count = snapshot->applied_operations().size();
   return status;
 }
 
@@ -797,8 +978,18 @@ Result<RevalidationReport> CapacityEngine::revalidate_recovered_state(
                       request.incarnation != impl_->bound_incarnation;
   }
 
-  const bool writable = impl_->store && impl_->store->writable();
-  if (writable && binding_changed) {
+  std::shared_ptr<const CapacityState> accepted = snapshot;
+  if (binding_changed) {
+    if (impl_->options.read_only) {
+      return Status::error(StatusCode::ReadOnly,
+                           "engine was opened read-only and cannot record the binding to epoch " +
+                               std::to_string(request.epoch.value()) + " incarnation " +
+                               std::to_string(request.incarnation.value()));
+    }
+    const Result<Generation> next = next_generation(snapshot->generation());
+    if (!next.ok()) {
+      return next.status();
+    }
     CapacityContent content = snapshot->content();
     content.epoch = request.epoch;
     content.incarnation = request.incarnation;
@@ -806,24 +997,23 @@ Result<RevalidationReport> CapacityEngine::revalidate_recovered_state(
     content.updated_at = request.as_of.value() > content.updated_at.value()
                              ? request.as_of
                              : content.updated_at;
-    content.generation = Generation(snapshot->generation().value() + 1);
+    content.generation = next.value();
     const Result<std::shared_ptr<const CapacityState>> built =
         CapacityState::build(std::move(content), impl_->options.limits);
     if (!built.ok()) {
       return built.status();
     }
-    const Result<CommitResult> committed = impl_->store->commit(*built.value());
-    if (!committed.ok()) {
-      return committed.status();
+    if (impl_->store) {
+      const Result<CommitResult> committed = impl_->store->commit(*built.value());
+      if (!committed.ok()) {
+        return committed.status();
+      }
     }
-    impl_->published.store(built.value());
-    report.generation = built.value()->generation();
-    // committed_generation is reported through the bound state below.
+    accepted = built.value();
+    report.generation = accepted->generation();
   }
 
-  impl_->bind(request.epoch, request.incarnation);
-  impl_->qualified_at = request.as_of;
-  impl_->lifecycle.store(EngineLifecycle::Current);
+  impl_->publish(accepted, request.as_of);
   return report;
 }
 
@@ -833,7 +1023,8 @@ Result<CommitResult> CapacityEngine::put_domain(const PowerDomain& domain,
   if (!impl_) {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
-  return impl_->apply(context, [&domain, presence](CapacityContent& content) -> Status {
+  const ResourceLimits& limits = impl_->options.limits;
+  return impl_->apply(context, [&domain, presence, &limits](CapacityContent& content) -> Status {
     const bool exists = content.domains.find(domain.id) != content.domains.end();
     if (presence == PresenceExpectation::MustNotExist && exists) {
       return Status::error(StatusCode::AlreadyExists,
@@ -853,6 +1044,12 @@ Result<CommitResult> CapacityEngine::put_domain(const PowerDomain& domain,
                              "domain '" + domain.id.value() + "' cites unknown parent '" +
                                  domain.parent->value() + "'");
       }
+    }
+    // The rules for a new record are checked here; `CapacityState::build` also
+    // reads records that an earlier release accepted.
+    const Status valid = validate_domain(domain, limits);
+    if (!valid.ok()) {
+      return valid;
     }
     content.domains[domain.id] = domain;
     return Status::success();
@@ -901,7 +1098,8 @@ Result<CommitResult> CapacityEngine::put_load(const LoadRecord& load, PresenceEx
   if (!impl_) {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
-  return impl_->apply(context, [&load, presence](CapacityContent& content) -> Status {
+  const ResourceLimits& limits = impl_->options.limits;
+  return impl_->apply(context, [&load, presence, &limits](CapacityContent& content) -> Status {
     const bool exists = content.loads.find(load.id) != content.loads.end();
     if (presence == PresenceExpectation::MustNotExist && exists) {
       return Status::error(StatusCode::AlreadyExists,
@@ -914,6 +1112,10 @@ Result<CommitResult> CapacityEngine::put_load(const LoadRecord& load, PresenceEx
       return Status::error(StatusCode::NotFound,
                            "load '" + load.id.value() + "' cites unknown domain '" +
                                load.domain.value() + "'");
+    }
+    const Status valid = validate_load(load, limits);
+    if (!valid.ok()) {
+      return valid;
     }
     content.loads[load.id] = load;
     return Status::success();
@@ -939,7 +1141,8 @@ Result<CommitResult> CapacityEngine::put_group(const RedundancyGroup& group,
   if (!impl_) {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
-  return impl_->apply(context, [&group, presence](CapacityContent& content) -> Status {
+  const ResourceLimits& limits = impl_->options.limits;
+  return impl_->apply(context, [&group, presence, &limits](CapacityContent& content) -> Status {
     RedundancyGroup canonical = group;
     const Status canonicalized = canonicalize_group_members(canonical.members);
     if (!canonicalized.ok()) {
@@ -960,6 +1163,10 @@ Result<CommitResult> CapacityEngine::put_group(const RedundancyGroup& group,
                              "redundancy group '" + canonical.id.value() + "' cites unknown member '" +
                                  member.value() + "'");
       }
+    }
+    const Status valid = validate_group(canonical, limits);
+    if (!valid.ok()) {
+      return valid;
     }
     content.groups[canonical.id] = std::move(canonical);
     return Status::success();
@@ -987,7 +1194,20 @@ Result<CommitResult> CapacityEngine::advance_source_generation(const SourceId& s
   if (!impl_) {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
-  return impl_->apply(context, [&source, next](CapacityContent& content) -> Status {
+  return impl_->apply(context, [&source, next, &context](CapacityContent& content) -> Status {
+    if (context.expected_source_generations.find(source) ==
+        context.expected_source_generations.end()) {
+      return Status::error(StatusCode::InvalidArgument,
+                           "source '" + source.value() +
+                               "' is advanced without being declared as read");
+    }
+    const auto advanced = context.advanced_source_generations.find(source);
+    if (advanced != context.advanced_source_generations.end() && advanced->second != next) {
+      return Status::error(StatusCode::InvalidArgument,
+                           "source '" + source.value() + "' is advanced to generation " +
+                               std::to_string(next.value()) + " and to generation " +
+                               std::to_string(advanced->second.value()) + " in one mutation");
+    }
     const auto found = content.source_generations.find(source);
     const Generation current =
         found == content.source_generations.end() ? Generation(0) : found->second;
@@ -1021,13 +1241,14 @@ Result<DomainAssessment> CapacityEngine::assess(const CapacityQuery& query) cons
   if (query.as_of.value() < 0) {
     return Status::error(StatusCode::InvalidArgument, "query instant must not be negative");
   }
-  Epoch bound_epoch;
-  Incarnation bound_incarnation;
-  {
-    const std::lock_guard<std::mutex> guard(impl_->binding_mutex);
-    bound_epoch = impl_->bound_epoch;
-    bound_incarnation = impl_->bound_incarnation;
+  const std::shared_ptr<const CapacityState> snapshot = impl_->snapshot();
+  if (!snapshot) {
+    return Status::error(StatusCode::Closed, "engine has no published state");
   }
+  // The binding is the one the snapshot carries: read separately, it could belong
+  // to another generation than the model.
+  const Epoch bound_epoch = snapshot->epoch();
+  const Incarnation bound_incarnation = snapshot->incarnation();
   if (query.expected_epoch.has_value() && *query.expected_epoch != bound_epoch) {
     return Status::error(StatusCode::StaleAuthority,
                          "query expects epoch " +
@@ -1041,10 +1262,6 @@ Result<DomainAssessment> CapacityEngine::assess(const CapacityQuery& query) cons
                              std::to_string(query.expected_incarnation->value()) +
                              " but this engine is bound to incarnation " +
                              std::to_string(bound_incarnation.value()));
-  }
-  const std::shared_ptr<const CapacityState> snapshot = impl_->snapshot();
-  if (!snapshot) {
-    return Status::error(StatusCode::Closed, "engine has no published state");
   }
   if (query.expected_generation.has_value() &&
       query.expected_generation->value() != snapshot->generation().value()) {
@@ -1066,24 +1283,21 @@ Result<std::vector<CandidateEvaluation>> CapacityEngine::evaluate_batch(
   if (!impl_) {
     return Status::error(StatusCode::Closed, "engine is not open");
   }
-  const EngineLifecycle current = impl_->current_lifecycle();
-  if (current == EngineLifecycle::Closed) {
-    return Status::error(StatusCode::Closed, "engine is closed");
-  }
-  if (current != EngineLifecycle::Current) {
-    return Status::error(StatusCode::NotRevalidated,
-                         "engine state has not been revalidated against current evidence and "
-                         "authority; call revalidate_recovered_state first");
-  }
-  if (context.as_of.value() < 0) {
-    return Status::error(StatusCode::InvalidArgument, "evaluation instant must not be negative");
-  }
   if (candidates.size() > impl_->options.limits.max_loads) {
     return Status::error(StatusCode::LimitExceeded,
                          "candidate batch of " + std::to_string(candidates.size()) +
                              " exceeds the load limit");
   }
+  // The whole call is judged in the documented order: a duplicate identity, a malformed
+  // candidate, and only then the engine and the generation the caller expects.
   std::set<LoadId> seen;
+  for (const CandidateLoad& candidate : candidates) {
+    if (!candidate.id.empty() && !seen.insert(candidate.id).second) {
+      return Status::error(StatusCode::DuplicateIdentity,
+                           "candidate load '" + candidate.id.value() +
+                               "' appears more than once in the batch");
+    }
+  }
   for (const CandidateLoad& candidate : candidates) {
     if (candidate.id.empty()) {
       return Status::error(StatusCode::InvalidArgument, "candidate load must name an identity");
@@ -1102,11 +1316,18 @@ Result<std::vector<CandidateEvaluation>> CapacityEngine::evaluate_batch(
                            "candidate load '" + candidate.id.value() +
                                "' exceeds the per-component limit");
     }
-    if (!seen.insert(candidate.id).second) {
-      return Status::error(StatusCode::DuplicateIdentity,
-                           "candidate load '" + candidate.id.value() +
-                               "' appears more than once in the batch");
-    }
+  }
+  const EngineLifecycle current = impl_->current_lifecycle();
+  if (current == EngineLifecycle::Closed) {
+    return Status::error(StatusCode::Closed, "engine is closed");
+  }
+  if (current != EngineLifecycle::Current) {
+    return Status::error(StatusCode::NotRevalidated,
+                         "engine state has not been revalidated against current evidence and "
+                         "authority; call revalidate_recovered_state first");
+  }
+  if (context.as_of.value() < 0) {
+    return Status::error(StatusCode::InvalidArgument, "evaluation instant must not be negative");
   }
 
   const std::shared_ptr<const CapacityState> snapshot = impl_->snapshot();
@@ -1125,11 +1346,11 @@ Result<std::vector<CandidateEvaluation>> CapacityEngine::evaluate_batch(
   // Candidates are applied cumulatively to an overlay, so a batch answers
   // whether the whole set fits, not whether each candidate fits in isolation.
   // The overlay never mutates the committed state.
-  std::map<DomainId, Power> extra;
+  Impl::BatchOverlay overlay;
   std::vector<CandidateEvaluation> results;
   results.reserve(candidates.size());
   for (const CandidateLoad& candidate : candidates) {
-    results.push_back(impl_->evaluate_one(*snapshot, candidate, context.as_of, extra));
+    results.push_back(impl_->evaluate_one(*snapshot, candidate, context.as_of, overlay));
   }
   return results;
 }
@@ -1168,15 +1389,18 @@ Result<RevalidationOutcome> CapacityEngine::revalidate(const AssessmentToken& to
   if (!snapshot) {
     return Status::error(StatusCode::Closed, "engine has no published state");
   }
-  Epoch bound_epoch;
-  Incarnation bound_incarnation;
-  {
-    const std::lock_guard<std::mutex> guard(impl_->binding_mutex);
-    bound_epoch = impl_->bound_epoch;
-    bound_incarnation = impl_->bound_incarnation;
-  }
+  const Epoch bound_epoch = snapshot->epoch();
+  const Incarnation bound_incarnation = snapshot->incarnation();
 
   RevalidationOutcome outcome;
+  if (request.expected_generation.has_value() &&
+      *request.expected_generation != snapshot->generation()) {
+    return Status::error(StatusCode::StaleGeneration,
+                         "revalidation expects generation " +
+                             std::to_string(request.expected_generation->value()) +
+                             " but the current generation is " +
+                             std::to_string(snapshot->generation().value()));
+  }
   if (token.store != snapshot->store_identity()) {
     outcome.verdict = RevalidationVerdict::Superseded;
     outcome.reason = ReasonCode::StoreIdentityMismatch;
@@ -1232,7 +1456,11 @@ Result<RevalidationOutcome> CapacityEngine::revalidate(const AssessmentToken& to
     outcome.current = std::move(fresh);
     return outcome;
   }
-  if (fresh.digest != token.digest) {
+  // The digest covers the instant of the answer. The fresh answer is held against the token
+  // at the instant the token names, so that the passing of time alone changes nothing.
+  DomainAssessment at_token_instant = fresh;
+  at_token_instant.as_of = token.as_of;
+  if (compute_digest(*snapshot, at_token_instant) != token.digest) {
     outcome.verdict = RevalidationVerdict::Superseded;
     outcome.reason = ReasonCode::EvidenceRevisionChanged;
     outcome.cause = StatusCode::Conflict;
@@ -1268,13 +1496,17 @@ Status CapacityEngine::close() {
   if (!impl_) {
     return Status::success();
   }
+  // Every call that has not begun is refused from here on. A mutation that is
+  // already committing keeps its store until it is finished, and a query that is
+  // already running keeps the snapshot it holds.
   impl_->lifecycle.store(EngineLifecycle::Closed);
+  const std::lock_guard<std::mutex> guard(impl_->mutation_mutex);
   Status status = Status::success();
   if (impl_->store) {
     status = impl_->store->close();
     impl_->store.reset();
   }
-  impl_.reset();
+  impl_->published.store(nullptr);
   return status;
 }
 

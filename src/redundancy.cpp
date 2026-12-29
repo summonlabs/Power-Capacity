@@ -70,7 +70,7 @@ Status canonicalize_group_members(std::vector<DomainId>& members) {
   return Status::success();
 }
 
-Status validate_group(const RedundancyGroup& group, const ResourceLimits& limits) {
+Status detail::validate_stored_group(const RedundancyGroup& group, const ResourceLimits& limits) {
   Status status = validate_identifier(group.id.value(), limits.max_identifier_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "redundancy group id: " + status.message());
@@ -82,9 +82,14 @@ Status validate_group(const RedundancyGroup& group, const ResourceLimits& limits
                              "' must cite the authority that asserts its obligation: " +
                              status.message());
   }
-  status = validate_label(group.label, limits.max_label_bytes);
+  status = validate_stored_label(group.label, limits.max_label_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "redundancy group label: " + status.message());
+  }
+  if (static_cast<std::uint8_t>(group.declared_class) >
+      static_cast<std::uint8_t>(RedundancyClass::Other)) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "redundancy group '" + group.id.value() + "' declares an unknown class");
   }
   if (group.members.size() < 2) {
     return Status::error(StatusCode::InvalidArgument,
@@ -129,6 +134,18 @@ Status validate_group(const RedundancyGroup& group, const ResourceLimits& limits
   }
   return detail::validate_source_generations(group.source_generations, limits,
                                              "redundancy group");
+}
+
+Status validate_group(const RedundancyGroup& group, const ResourceLimits& limits) {
+  Status status = detail::validate_stored_group(group, limits);
+  if (!status.ok()) {
+    return status;
+  }
+  status = validate_label(group.label, limits.max_label_bytes);
+  if (!status.ok()) {
+    return Status::error(status.code(), "redundancy group label: " + status.message());
+  }
+  return Status::success();
 }
 
 }  // namespace power_capacity

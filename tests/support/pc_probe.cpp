@@ -10,6 +10,8 @@
 // the operating system releases the file lock it held.
 
 #include <algorithm>
+#include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -82,6 +84,20 @@ void dump_argv(int argc, char** argv) {
   std::cerr << "\n";
 }
 
+/// Reads a decimal number that fills the whole text. A number that cannot be read is
+/// a wrong command line: read as zero it would mean something else, for a count even
+/// a loop of a million commits.
+template <typename Integer>
+bool number(const std::string& text, Integer& out) {
+  const char* const end = text.data() + text.size();
+  const std::from_chars_result read = std::from_chars(text.data(), end, out, 10);
+  if (read.ec == std::errc() && read.ptr == end) {
+    return true;
+  }
+  std::cerr << "not a number: '" << text << "'\n";
+  return false;
+}
+
 bool parse(int argc, char** argv, Options& options) {
   // The mode is the first token that is not an option, whichever position the
   // runtime places it in. Relying on a fixed index would make the probe depend on
@@ -100,6 +116,7 @@ bool parse(int argc, char** argv, Options& options) {
     return false;
   }
 
+  bool readable = true;
   for (; index < argc; ++index) {
     const std::string flag = argv[index];
     auto next = [&]() -> std::string {
@@ -114,28 +131,28 @@ bool parse(int argc, char** argv, Options& options) {
     } else if (flag == "--source") {
       options.source = next();
     } else if (flag == "--count") {
-      options.count = std::strtoull(next().c_str(), nullptr, 10);
+      readable = number(next(), options.count) && readable;
     } else if (flag == "--start") {
-      options.start = std::strtoull(next().c_str(), nullptr, 10);
+      readable = number(next(), options.start) && readable;
     } else if (flag == "--tick") {
-      options.tick = std::strtoll(next().c_str(), nullptr, 10);
+      readable = number(next(), options.tick) && readable;
     } else if (flag == "--generation") {
-      options.generation = std::strtoull(next().c_str(), nullptr, 10);
+      readable = number(next(), options.generation) && readable;
     } else if (flag == "--bytes") {
-      options.bytes = std::strtoull(next().c_str(), nullptr, 10);
+      readable = number(next(), options.bytes) && readable;
     } else if (flag == "--domain") {
       options.domain = next();
     } else if (flag == "--kind") {
       options.kind = next();
     } else if (flag == "--nominal-w") {
-      options.nominal_watts = std::strtoll(next().c_str(), nullptr, 10);
+      readable = number(next(), options.nominal_watts) && readable;
     } else {
       std::cerr << "unknown probe option: " << flag << "\n";
       dump_argv(argc, argv);
       return false;
     }
   }
-  return true;
+  return readable;
 }
 
 void write_ready(const Options& options, const std::string& extra) {

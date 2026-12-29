@@ -1,5 +1,6 @@
 #include "power_capacity/state.hpp"
 
+#include <limits>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +60,13 @@ struct CapacityState::Impl {
 
   std::map<DomainId, CapacityDerivation> derivations;
   std::map<GroupId, GroupDerivation> group_derivations;
+  /// The instants at which the evidence of every member is current.
+  struct EvidenceWindow {
+    bool complete = true;
+    Tick from = Tick(std::numeric_limits<std::int64_t>::min());
+    Tick until = Tick(std::numeric_limits<std::int64_t>::max());
+  };
+  std::map<GroupId, EvidenceWindow> group_evidence;
 };
 
 const CapacityState::Impl& CapacityState::impl() const noexcept {
@@ -111,7 +119,7 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
                                "' does not match the record identity '" +
                                entry.second.id.value() + "'");
     }
-    status = validate_domain(entry.second, limits);
+    status = detail::validate_stored_domain(entry.second, limits);
     if (!status.ok()) {
       return status;
     }
@@ -123,7 +131,7 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
                                "' does not match the record identity '" +
                                entry.second.id.value() + "'");
     }
-    status = validate_load(entry.second, limits);
+    status = detail::validate_stored_load(entry.second, limits);
     if (!status.ok()) {
       return status;
     }
@@ -140,7 +148,7 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
                                "' does not match the record identity '" +
                                entry.second.id.value() + "'");
     }
-    status = validate_group(entry.second, limits);
+    status = detail::validate_stored_group(entry.second, limits);
     if (!status.ok()) {
       return status;
     }
@@ -164,6 +172,7 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
   // --- containment forest -------------------------------------------------
   for (const auto& entry : content.domains) {
     const PowerDomain& domain = entry.second;
+    impl->children[domain.id];
     if (domain.parent.has_value()) {
       if (content.domains.find(*domain.parent) == content.domains.end()) {
         return Status::error(StatusCode::NotFound,
@@ -171,8 +180,6 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
                                  domain.parent->value() + "'");
       }
       impl->children[*domain.parent].push_back(domain.id);
-    } else {
-      impl->children[domain.id];
     }
   }
 
@@ -408,6 +415,17 @@ Result<std::shared_ptr<const CapacityState>> CapacityState::build(CapacityConten
       apply_shared_upstream_limit(group_derivation, *limiter, *limiter_headroom);
     }
     impl->group_derivations.emplace(group.id, group_derivation);
+    Impl::EvidenceWindow window;
+    for (const DomainId& member : group.members) {
+      const std::optional<EvidenceRef>& evidence = content.domains.at(member).evidence;
+      if (!evidence.has_value()) {
+        window.complete = false;
+        break;
+      }
+      window.from = std::max(window.from, evidence->observed_at);
+      window.until = std::min(window.until, evidence->valid_until);
+    }
+    impl->group_evidence.emplace(group.id, window);
   }
 
   impl->content = std::move(content);
@@ -532,6 +550,13 @@ const GroupDerivation* CapacityState::group_derivation_of(const GroupId& id) con
   const auto& map = impl().group_derivations;
   const auto found = map.find(id);
   return found == map.end() ? nullptr : &found->second;
+}
+
+bool CapacityState::group_evidence_is_current(const GroupId& id, Tick as_of) const noexcept {
+  const auto& map = impl().group_evidence;
+  const auto found = map.find(id);
+  return found != map.end() && found->second.complete && found->second.from <= as_of &&
+         as_of < found->second.until;
 }
 
 Power CapacityState::rolled_up_committed_of(const DomainId& id) const noexcept {

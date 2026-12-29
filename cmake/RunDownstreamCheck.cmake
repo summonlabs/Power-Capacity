@@ -89,12 +89,27 @@ set(configure_command "${CMAKE_COMMAND}"
 if(DEFINED PC_GENERATOR AND NOT PC_GENERATOR STREQUAL "")
   list(APPEND configure_command -G "${PC_GENERATOR}")
 endif()
+# A multi-configuration generator takes the configuration when it builds, every other one
+# when it is configured. Built as something else than the installed library, the consumer
+# would not link or would not test what was installed.
+set(build_configuration "")
 if(DEFINED PC_CONFIG AND NOT PC_CONFIG STREQUAL "")
   list(APPEND configure_command "-DCMAKE_BUILD_TYPE=${PC_CONFIG}")
+  set(build_configuration --config "${PC_CONFIG}")
+endif()
+# The library links only with the compiler family that built it. The MSVC one comes with
+# the developer environment entered above.
+if(DEFINED PC_CXX_COMPILER AND NOT PC_CXX_COMPILER STREQUAL "")
+  get_filename_component(pc_compiler_name "${PC_CXX_COMPILER}" NAME_WE)
+  string(TOLOWER "${pc_compiler_name}" pc_compiler_name)
+  if(NOT pc_compiler_name STREQUAL "cl")
+    list(APPEND configure_command "-DCMAKE_CXX_COMPILER=${PC_CXX_COMPILER}")
+  endif()
 endif()
 
 pc_run("downstream configure" ${configure_command})
-pc_run("downstream build" "${CMAKE_COMMAND}" --build "${PC_BINARY_DIR}")
-pc_run("downstream run" "${CMAKE_COMMAND}" --build "${PC_BINARY_DIR}" --target run_consumer)
+pc_run("downstream build" "${CMAKE_COMMAND}" --build "${PC_BINARY_DIR}" ${build_configuration})
+pc_run("downstream run" "${CMAKE_COMMAND}" --build "${PC_BINARY_DIR}" ${build_configuration}
+       --target run_consumer)
 
 message(STATUS "downstream consumer output:\n${pc_last_output}")

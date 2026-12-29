@@ -98,6 +98,9 @@ class CapacityState {
 
   const CapacityDerivation* derivation_of(const DomainId& id) const noexcept;
   const GroupDerivation* group_derivation_of(const GroupId& id) const noexcept;
+  /// True when the evidence of every member of the group is current at `as_of`. The common
+  /// window is prepared when the state is built. False for an unknown group.
+  bool group_evidence_is_current(const GroupId& id, Tick as_of) const noexcept;
 
   Power rolled_up_committed_of(const DomainId& id) const noexcept;
   Power rolled_up_protected_of(const DomainId& id) const noexcept;

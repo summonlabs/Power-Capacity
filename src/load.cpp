@@ -26,7 +26,7 @@ Result<LoadClass> parse_load_class(std::string_view text) {
   return Status::error(StatusCode::InvalidArgument, "unknown load class: '" + std::string(text) + "'");
 }
 
-Status validate_load(const LoadRecord& load, const ResourceLimits& limits) {
+Status detail::validate_stored_load(const LoadRecord& load, const ResourceLimits& limits) {
   Status status = validate_identifier(load.id.value(), limits.max_identifier_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "load id: " + status.message());
@@ -42,9 +42,13 @@ Status validate_load(const LoadRecord& load, const ResourceLimits& limits) {
         "load '" + load.id.value() +
             "' must cite the authority that granted the commitment: " + status.message());
   }
-  status = validate_label(load.label, limits.max_label_bytes);
+  status = validate_stored_label(load.label, limits.max_label_bytes);
   if (!status.ok()) {
     return Status::error(status.code(), "load label: " + status.message());
+  }
+  if (static_cast<std::uint8_t>(load.load_class) > static_cast<std::uint8_t>(LoadClass::Protected)) {
+    return Status::error(StatusCode::InvalidArgument,
+                         "load '" + load.id.value() + "' declares an unknown load class");
   }
   if (load.load.is_negative() || load.load.is_zero()) {
     return Status::error(StatusCode::InvalidArgument,
@@ -57,6 +61,18 @@ Status validate_load(const LoadRecord& load, const ResourceLimits& limits) {
                              " mW above the per-component limit");
   }
   return detail::validate_evidence_ref(load.evidence, limits, "load");
+}
+
+Status validate_load(const LoadRecord& load, const ResourceLimits& limits) {
+  Status status = detail::validate_stored_load(load, limits);
+  if (!status.ok()) {
+    return status;
+  }
+  status = validate_label(load.label, limits.max_label_bytes);
+  if (!status.ok()) {
+    return Status::error(status.code(), "load label: " + status.message());
+  }
+  return Status::success();
 }
 
 }  // namespace power_capacity

@@ -4,7 +4,7 @@
 #include <limits>
 #include <string>
 
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#if defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
 #endif
 
@@ -19,25 +19,27 @@ namespace {
 struct WideProduct {
   std::uint64_t high = 0;
   std::uint64_t low = 0;
-  bool overflowed = false;
 };
 
 WideProduct multiply_wide(std::uint64_t left, std::uint64_t right) noexcept {
   WideProduct product;
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#if defined(_MSC_VER) && defined(_M_X64)
   product.low = _umul128(left, right, &product.high);
 #elif defined(__SIZEOF_INT128__)
-  const unsigned __int128 wide =
-      static_cast<unsigned __int128>(left) * static_cast<unsigned __int128>(right);
+  __extension__ using Wide = unsigned __int128;
+  const Wide wide = static_cast<Wide>(left) * static_cast<Wide>(right);
   product.low = static_cast<std::uint64_t>(wide);
   product.high = static_cast<std::uint64_t>(wide >> 64);
 #else
-  if (right != 0 && left > (std::numeric_limits<std::uint64_t>::max() / right)) {
-    product.overflowed = true;
-    return product;
-  }
-  product.low = left * right;
-  product.high = 0;
+  // Schoolbook multiplication in 32-bit halves, for a toolchain without a wide product.
+  constexpr std::uint64_t mask = 0xFFFFFFFFULL;
+  const std::uint64_t low_low = (left & mask) * (right & mask);
+  const std::uint64_t high_low = (left >> 32) * (right & mask);
+  const std::uint64_t low_high = (left & mask) * (right >> 32);
+  const std::uint64_t middle = (low_low >> 32) + (high_low & mask) + (low_high & mask);
+  product.low = (middle << 32) | (low_low & mask);
+  product.high =
+      (left >> 32) * (right >> 32) + (high_low >> 32) + (low_high >> 32) + (middle >> 32);
 #endif
   return product;
 }
@@ -155,21 +157,18 @@ ClampedDifference subtract_power_clamped(Power left, Power right) noexcept {
   ClampedDifference difference;
   const std::int64_t a = left.milliwatts();
   const std::int64_t b = right.milliwatts();
-  if (b > 0 && a < std::numeric_limits<std::int64_t>::min() + b) {
-    // Cannot happen for the non-negative quantities this model subtracts, but a
-    // clamp is still the safe answer.
+  if (a < b) {
     difference.value = Power(0);
     difference.clamped = true;
     return difference;
   }
-  const std::int64_t raw = a - b;
-  if (raw < 0) {
-    difference.value = Power(0);
-    difference.clamped = true;
+  if (b < 0 && a > std::numeric_limits<std::int64_t>::max() + b) {
+    // Cannot happen for the non-negative quantities this model subtracts. The exact
+    // difference is positive, so it stays at the end of the range and is not a clamp to zero.
+    difference.value = Power(std::numeric_limits<std::int64_t>::max());
     return difference;
   }
-  difference.value = Power(raw);
-  difference.clamped = false;
+  difference.value = Power(a - b);
   return difference;
 }
 
@@ -211,11 +210,6 @@ Result<std::uint64_t> mul_div_floor(std::uint64_t value, std::uint64_t multiplie
     return std::uint64_t{0};
   }
   const WideProduct product = multiply_wide(value, multiplier);
-  if (product.overflowed) {
-    return Status::error(StatusCode::LimitExceeded,
-                         "mul_div_floor requires a 128-bit intermediate product that this toolchain "
-                         "cannot compute exactly");
-  }
   if (product.high >= divisor) {
     return Status::error(StatusCode::LimitExceeded, "mul_div_floor quotient exceeds 64 bits");
   }

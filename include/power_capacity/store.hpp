@@ -21,12 +21,12 @@ struct StoreReadOptions {
   /// When present, the store must carry exactly this identity or the read fails
   /// with `StatusCode::StaleAuthority`. This is the primary defense against
   /// silently adopting a swapped or unrelated store.
-  std::optional<StoreIdentity> expected_store_identity;
+  std::optional<StoreIdentity> expected_store_identity{};
   /// When present, the store must be committed at or above this generation or the
   /// read fails with `StatusCode::StaleGeneration`. A store file can be replaced
   /// by an older but perfectly valid copy of itself, which no checksum can
   /// detect; a durable floor recorded elsewhere is what detects it.
-  std::optional<Generation> minimum_generation;
+  std::optional<Generation> minimum_generation{};
   /// When true, refuse to read a store whose recorded creation path differs from
   /// the path being read, with `StatusCode::Conflict`.
   bool enforce_path_binding = false;

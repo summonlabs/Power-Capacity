@@ -56,6 +56,30 @@ if(TARGET power_capacity_cli)
   power_capacity_add_test(pc_test_cli test_cli.cpp)
 endif()
 
+# One program per subject of the README and of docs/artifact-format.md. Every case works in
+# a directory of its own; tool and process start the programs.
+foreach(subject IN ITEMS store recovery format codec digest mutation lifecycle threads derivation
+                         rollup candidate model values declarations tool process)
+  set(contract_target test_contract_${subject})
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${contract_target}.cpp")
+    continue()
+  endif()
+  if(subject STREQUAL "tool" AND NOT TARGET power_capacity_cli)
+    continue()
+  endif()
+  power_capacity_add_test(${contract_target} contract/${contract_target}.cpp
+                          contract/end_children.cpp)
+  foreach(program IN ITEMS pc_bench_capacity pc_example_basic_capacity
+                           pc_example_redundancy_bottleneck pc_example_persistence_recovery)
+    if(TARGET ${program})
+      string(TOUPPER "${program}" program_name)
+      target_compile_definitions(${contract_target} PRIVATE
+                                 "PROGRAM_${program_name}=\"$<TARGET_FILE:${program}>\"")
+      add_dependencies(${contract_target} ${program})
+    endif()
+  endforeach()
+endforeach()
+
 # The downstream consumer is configured, built, and run out of tree against an
 # installed package. It is enabled by pointing POWER_CAPACITY_DOWNSTREAM_PREFIX at
 # an install prefix produced by this project.

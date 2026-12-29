@@ -5,13 +5,26 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "power_capacity/evidence.hpp"
 #include "power_capacity/ids.hpp"
 #include "power_capacity/limits.hpp"
+#include "power_capacity/load.hpp"
+#include "power_capacity/power_domain.hpp"
+#include "power_capacity/redundancy.hpp"
 #include "power_capacity/status.hpp"
 
 namespace power_capacity::detail {
+
+/// The rules for records that a store already holds. They differ from the public
+/// validators in one point: release 1.0.0 accepted a label whose bytes are not UTF-8,
+/// and a store that carries one has to stay readable. New records go through
+/// `validate_domain`, `validate_load`, and `validate_group`.
+Status validate_stored_label(std::string_view text, std::size_t max_bytes);
+Status validate_stored_domain(const PowerDomain& domain, const ResourceLimits& limits);
+Status validate_stored_load(const LoadRecord& load, const ResourceLimits& limits);
+Status validate_stored_group(const RedundancyGroup& group, const ResourceLimits& limits);
 
 /// Validates an optional evidence reference: identifier forms, non-negative
 /// observation instant, and a non-empty validity window.

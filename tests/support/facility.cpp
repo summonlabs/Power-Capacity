@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -32,17 +33,21 @@ namespace {
 std::filesystem::path make_temp_directory() {
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
   static std::uint64_t counter = 0;
-  ++counter;
   std::filesystem::path base = std::filesystem::temp_directory_path();
   base /= "power-capacity-tests";
-  std::filesystem::path candidate =
-      base / ("run-" + std::to_string(stamp) + "-" + std::to_string(counter));
   std::error_code error;
-  std::filesystem::create_directories(candidate, error);
-  if (error) {
-    throw std::runtime_error("could not create a temporary directory: " + error.message());
+  std::filesystem::create_directories(base, error);
+  // Two programs that start at the same instant compute the same name. Only the one
+  // that creates the directory owns it; the other one takes the next name.
+  while (!error) {
+    ++counter;
+    std::filesystem::path candidate =
+        base / ("run-" + std::to_string(stamp) + "-" + std::to_string(counter));
+    if (std::filesystem::create_directory(candidate, error) && !error) {
+      return candidate;
+    }
   }
-  return candidate;
+  throw std::runtime_error("could not create a temporary directory: " + error.message());
 }
 
 }  // namespace

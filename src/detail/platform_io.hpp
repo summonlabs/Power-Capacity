@@ -17,7 +17,7 @@
 
 namespace power_capacity::detail {
 
-/// Reads at most `max_bytes`. The size is checked from the file metadata before
+/// Reads at most `max_bytes`. The size is checked from the open file before
 /// any buffer is allocated, so an oversized or maliciously large artifact is
 /// refused without allocating for it.
 Result<std::vector<std::byte>> read_file_bounded(const std::filesystem::path& path,
@@ -38,8 +38,7 @@ Status write_file_durable(const std::filesystem::path& path, std::span<const std
 Status sync_directory(const std::filesystem::path& directory);
 
 /// Atomically replaces `to` with `from`. On Windows this is
-/// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` underneath
-/// `std::filesystem::rename`; on POSIX it is `rename(2)`.
+/// `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`; on POSIX it is `rename(2)`.
 Status atomic_replace(const std::filesystem::path& from, const std::filesystem::path& to);
 
 Status remove_file(const std::filesystem::path& path) noexcept;

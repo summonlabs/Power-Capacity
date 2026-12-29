@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 
 #include "power_capacity/capacity.hpp"
@@ -103,6 +104,17 @@ template <typename T>
   return value.status();
 }
 
+/// The value of a result that must hold. A failure is reported and leaves the test.
+template <typename T>
+T require_ok(::power_capacity::Result<T> result, const char* expression, const char* file,
+             int line) {
+  if (!result.ok()) {
+    report_failure(file, line, std::string(expression) + " is ok",
+                   "status=" + display(result.status()));
+  }
+  return std::move(result.value());
+}
+
 int run_all(int argc, char** argv);
 
 }  // namespace pc_test
@@ -149,15 +161,8 @@ int run_all(int argc, char** argv);
   } while (false)
 
 /// Requires the result to hold and returns its value.
-#define PC_REQUIRE_OK(expression)                                                       \
-  ([&]() {                                                                              \
-    auto pc_result_value = (expression);                                                \
-    if (!pc_result_value.ok()) {                                                        \
-      ::pc_test::report_failure(__FILE__, __LINE__, #expression " is ok",               \
-                                "status=" + ::pc_test::display(pc_result_value.status())); \
-    }                                                                                   \
-    return pc_result_value.value();                                                     \
-  }())
+#define PC_REQUIRE_OK(expression) \
+  ::pc_test::require_ok((expression), #expression, __FILE__, __LINE__)
 
 /// Requires the status to fail with exactly the given code. Accepts either a
 /// `Status` or a `Result<T>`.

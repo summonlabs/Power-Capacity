@@ -4,10 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,13 +34,16 @@ std::uint64_t now_nanos() noexcept {
 /// Normalizes a path for the creation-path binding check. Case is folded on
 /// Windows because the platform's file system is case-insensitive.
 std::string normalize_path(const std::filesystem::path& path) {
+  // A name of a file that does not exist yet stays relative in weakly_canonical, so it is made
+  // absolute first: the store must recognise its own path once the file is there.
   std::error_code error;
-  std::filesystem::path normalized = std::filesystem::weakly_canonical(path, error);
+  std::filesystem::path absolute = std::filesystem::absolute(path, error);
   if (error) {
-    normalized = std::filesystem::absolute(path, error);
-    if (error) {
-      normalized = path;
-    }
+    absolute = path;
+  }
+  std::filesystem::path normalized = std::filesystem::weakly_canonical(absolute, error);
+  if (error) {
+    normalized = absolute;
   }
   std::string text = detail::path_utf8(normalized);
 #if defined(_WIN32)
@@ -65,18 +70,21 @@ void sweep_staging_files(const std::filesystem::path& store_path) noexcept {
   const std::filesystem::path directory = store_path.parent_path().empty()
                                               ? std::filesystem::path(".")
                                               : store_path.parent_path();
-  const std::string prefix = detail::path_utf8(store_path.filename()) + kStagingMarker;
+  // Names are compared as the file system gives them: a name of somebody else need not be
+  // convertible to anything.
+  std::filesystem::path marked = store_path.filename();
+  marked += kStagingMarker;
+  const std::filesystem::path::string_type& prefix = marked.native();
   std::error_code error;
   std::filesystem::directory_iterator iterator(directory, error);
-  if (error) {
-    return;
-  }
   std::size_t removed = 0;
-  for (const std::filesystem::directory_entry& entry : iterator) {
+  for (; !error && iterator != std::filesystem::directory_iterator(); iterator.increment(error)) {
+    const std::filesystem::directory_entry& entry = *iterator;
     if (removed >= kMaxStagingSweep) {
       return;
     }
-    const std::string name = detail::path_utf8(entry.path().filename());
+    const std::filesystem::path file_name = entry.path().filename();
+    const std::filesystem::path::string_type& name = file_name.native();
     if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) {
       continue;
     }
@@ -110,8 +118,13 @@ CapacityStore::~CapacityStore() = default;
 CapacityStore::CapacityStore(CapacityStore&&) noexcept = default;
 CapacityStore& CapacityStore::operator=(CapacityStore&&) noexcept = default;
 
-Result<std::shared_ptr<const CapacityState>> CapacityStore::read_file(
-    const std::filesystem::path& path, const StoreReadOptions& options) {
+namespace {
+
+/// The strict read path. `file_bytes` and `payload_crc32c` describe the artifact that was read.
+Result<std::shared_ptr<const CapacityState>> read_artifact(const std::filesystem::path& path,
+                                                           const StoreReadOptions& options,
+                                                           std::uint64_t& file_bytes,
+                                                           std::uint32_t& payload_crc32c) {
   // The strict read path applies the same path validation as the open path, so an
   // inspection tool can never read through a link or a directory that the engine
   // itself would refuse.
@@ -130,6 +143,8 @@ Result<std::shared_ptr<const CapacityState>> CapacityStore::read_file(
     return decoded.status();
   }
 
+  file_bytes = decoded.value().file_bytes;
+  payload_crc32c = decoded.value().payload_crc32c;
   CapacityContent content = decoded.value().content;
   if (options.expected_store_identity.has_value() &&
       content.store_identity != *options.expected_store_identity) {
@@ -155,6 +170,22 @@ Result<std::shared_ptr<const CapacityState>> CapacityStore::read_file(
                              content.created_path + "' and path binding is enforced");
   }
   return CapacityState::build(std::move(content), options.limits);
+}
+
+Status below_floor(const std::filesystem::path& path) {
+  return Status::error(StatusCode::StaleGeneration,
+                       "store '" + detail::path_utf8(path) +
+                           "' is missing, and a new store would begin below the required "
+                           "generation floor");
+}
+
+}  // namespace
+
+Result<std::shared_ptr<const CapacityState>> CapacityStore::read_file(
+    const std::filesystem::path& path, const StoreReadOptions& options) {
+  std::uint64_t file_bytes = 0;
+  std::uint32_t payload_crc32c = 0;
+  return read_artifact(path, options, file_bytes, payload_crc32c);
 }
 
 Status CapacityStore::verify_file(const std::filesystem::path& path,
@@ -191,9 +222,20 @@ Result<std::shared_ptr<CapacityStore>> CapacityStore::open(const StoreOpenOption
   store->info_.writable = options.access == StoreAccess::ReadWrite;
   store->info_.format_version = detail::kArtifactFormatVersion;
 
-  const bool exists = std::filesystem::exists(options.path);
+  std::error_code exists_error;
+  bool exists = std::filesystem::exists(options.path, exists_error);
   const bool writable = options.access == StoreAccess::ReadWrite;
-
+  // A new store begins at generation 1. Below a floor that is a rollback like any other.
+  const bool new_is_too_old =
+      options.minimum_generation.has_value() && options.minimum_generation->value() > 1;
+  // A writer replaces the file, and on Windows its name is gone for an instant meanwhile. Before
+  // a store is reported as missing, it is looked for again.
+  for (int again = 0;
+       !exists && (!writable || !options.create_if_missing || new_is_too_old) && again < 5;
+       ++again) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    exists = std::filesystem::exists(options.path, exists_error);
+  }
   if (!exists && !options.create_if_missing) {
     return Status::error(StatusCode::NotFound,
                          "store not found at '" + detail::path_utf8(options.path) + "'");
@@ -204,12 +246,29 @@ Result<std::shared_ptr<CapacityStore>> CapacityStore::open(const StoreOpenOption
                              "' and this open is read-only");
   }
 
+  if (!exists && new_is_too_old) {
+    return below_floor(options.path);
+  }
   if (writable) {
     Result<detail::ExclusiveFileLock> lock = detail::ExclusiveFileLock::acquire(lock_path_for(options.path));
     if (!lock.ok()) {
       return lock.status();
     }
     impl->lock = std::move(lock.value());
+    // Only the holder of the lock can tell: another process may have created the store since.
+    exists = std::filesystem::exists(options.path, exists_error);
+    if (exists_error) {
+      return Status::error(StatusCode::IoFailure, "could not look for the store at '" +
+                                                      detail::path_utf8(options.path) +
+                                                      "': " + exists_error.message());
+    }
+    if (!exists && !options.create_if_missing) {
+      return Status::error(StatusCode::NotFound,
+                           "store not found at '" + detail::path_utf8(options.path) + "'");
+    }
+    if (!exists && new_is_too_old) {
+      return below_floor(options.path);
+    }
   }
 
   std::shared_ptr<const CapacityState> state;
@@ -221,7 +280,8 @@ Result<std::shared_ptr<CapacityStore>> CapacityStore::open(const StoreOpenOption
     read_options.expected_store_identity = options.expected_store_identity;
     read_options.minimum_generation = options.minimum_generation;
     read_options.enforce_path_binding = options.enforce_path_binding;
-    const Result<std::shared_ptr<const CapacityState>> read = read_file(options.path, read_options);
+    const Result<std::shared_ptr<const CapacityState>> read = read_artifact(
+        options.path, read_options, store->info_.file_bytes, store->info_.payload_crc32c);
     if (!read.ok()) {
       return read.status();
     }
@@ -286,8 +346,6 @@ Result<std::shared_ptr<CapacityStore>> CapacityStore::open(const StoreOpenOption
   store->info_.group_count = state->group_count();
   store->info_.source_count = state->source_count();
   store->info_.applied_operation_count = state->applied_operations().size();
-  const Result<std::uint64_t> size = detail::file_size(options.path);
-  store->info_.file_bytes = size.ok() ? size.value() : 0;
   store->open_ = true;
   return store;
 }
@@ -303,6 +361,9 @@ Result<CommitResult> CapacityStore::commit(const CapacityState& state) {
     return Status::error(StatusCode::StaleAuthority,
                          "state carries store identity " + state.store_identity().to_hex() +
                              " but this store is " + info_.store_identity.to_hex());
+  }
+  if (info_.generation.value() == std::numeric_limits<std::uint64_t>::max()) {
+    return Status::error(StatusCode::LimitExceeded, "the store is at its last generation");
   }
   const std::uint64_t expected_generation = info_.generation.value() + 1;
   if (state.generation().value() != expected_generation) {
@@ -398,10 +459,7 @@ Result<CommitResult> CapacityStore::commit(const CapacityState& state) {
   info_.applied_operation_count = state.applied_operations().size();
   info_.path_binding_matches =
       state.created_path().empty() || state.created_path() == normalize_path(impl_->path);
-  const Result<std::uint64_t> size = detail::file_size(impl_->path);
-  if (size.ok()) {
-    info_.file_bytes = size.value();
-  }
+  info_.file_bytes = metrics.bytes_written;
   impl_->publish_count += 1;
   info_.publish_count = impl_->publish_count;
   info_.payload_crc32c = encoded.value().payload_crc32c;

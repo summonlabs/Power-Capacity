@@ -4,18 +4,39 @@
 // instant, and the authority binding given on the command line, and it never
 // consults a wall clock for an authoritative decision.
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <shellapi.h>
+#endif
 
 #include "cli_json.hpp"
 #include "power_capacity/engine.hpp"
@@ -59,12 +80,22 @@ constexpr int kExitOk = 0;
 constexpr int kExitFailure = 1;
 constexpr int kExitUsage = 2;
 
+/// The options that stand alone. Every other option takes a value.
+constexpr std::string_view kFlagOptions[] = {
+    "json",       "read-only",      "writable", "create", "enforce-path-binding",
+    "must-exist", "must-not-exist", "help",     "version"};
+
+bool is_flag_option(std::string_view name) {
+  return std::find(std::begin(kFlagOptions), std::end(kFlagOptions), name) !=
+         std::end(kFlagOptions);
+}
+
 class Arguments {
  public:
-  static Arguments parse(int argc, char** argv) {
+  static Arguments parse(const std::vector<std::string>& tokens) {
     Arguments arguments;
-    for (int index = 0; index < argc; ++index) {
-      std::string token = argv[index];
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+      std::string token = tokens[index];
       if (token.rfind("--", 0) != 0) {
         arguments.positional_.push_back(std::move(token));
         continue;
@@ -75,8 +106,9 @@ class Arguments {
         arguments.values_[token.substr(0, equals)].push_back(token.substr(equals + 1));
         continue;
       }
-      if (index + 1 < argc && std::string_view(argv[index + 1]).rfind("--", 0) != 0) {
-        arguments.values_[token].push_back(argv[index + 1]);
+      if (!is_flag_option(token) && index + 1 < tokens.size() &&
+          tokens[index + 1].rfind("--", 0) != 0) {
+        arguments.values_[token].push_back(tokens[index + 1]);
         ++index;
       } else {
         arguments.flags_.insert(std::move(token));
@@ -113,6 +145,9 @@ class Arguments {
   }
 
   const std::vector<std::string>& positional() const { return positional_; }
+  /// Every option that was given with a value, and every one that was given without.
+  const std::map<std::string, std::vector<std::string>>& values() const { return values_; }
+  const std::set<std::string>& flags() const { return flags_; }
 
  private:
   std::map<std::string, std::vector<std::string>> values_;
@@ -120,36 +155,49 @@ class Arguments {
   std::vector<std::string> positional_;
 };
 
-Status parse_i64(std::string_view name, const std::string& text, std::int64_t& out) {
+/// Reads a decimal integer that fills the whole text: digits, with at most one
+/// sign in front of them.
+template <typename Integer>
+Status parse_integer(std::string_view name, const std::string& text, Integer& out) {
   if (text.empty()) {
     return Status::error(StatusCode::InvalidArgument, std::string(name) + " must not be empty");
   }
-  std::size_t consumed = 0;
-  try {
-    const long long value = std::stoll(text, &consumed, 10);
-    if (consumed != text.size()) {
-      throw std::invalid_argument("trailing");
-    }
-    out = static_cast<std::int64_t>(value);
-  } catch (const std::exception&) {
+  const std::size_t sign = text.front() == '+' || text.front() == '-' ? 1 : 0;
+  if (text.size() == sign || text.find_first_not_of("0123456789", sign) != std::string::npos) {
     return Status::error(StatusCode::InvalidArgument,
                          std::string(name) + " must be a decimal integer, got '" + text + "'");
   }
+  if constexpr (!std::numeric_limits<Integer>::is_signed) {
+    if (text.front() == '-') {
+      return Status::error(StatusCode::InvalidArgument,
+                           std::string(name) + " must not be negative");
+    }
+  }
+  const char* const first = text.data() + (text.front() == '+' ? 1 : 0);
+  Integer value = 0;
+  if (std::from_chars(first, text.data() + text.size(), value, 10).ec != std::errc()) {
+    return Status::error(StatusCode::InvalidArgument,
+                         std::string(name) + " is outside the supported range, got '" + text + "'");
+  }
+  out = value;
   return Status::success();
 }
 
+Status parse_i64(std::string_view name, const std::string& text, std::int64_t& out) {
+  return parse_integer(name, text, out);
+}
+
 Status parse_u64(std::string_view name, const std::string& text, std::uint64_t& out) {
-  std::int64_t signed_value = 0;
-  const Status status = parse_i64(name, text, signed_value);
-  if (!status.ok()) {
-    return status;
-  }
-  if (signed_value < 0) {
+  return parse_integer(name, text, out);
+}
+
+Status parse_tick(std::string_view name, const std::string& text, std::int64_t& out) {
+  const Status status = parse_i64(name, text, out);
+  if (status.ok() && out < 0) {
     return Status::error(StatusCode::InvalidArgument,
                          std::string(name) + " must not be negative");
   }
-  out = static_cast<std::uint64_t>(signed_value);
-  return Status::success();
+  return status;
 }
 
 Status required_flag(const Arguments& arguments, std::string_view name, std::string& out) {
@@ -167,13 +215,9 @@ Status required_tick(const Arguments& arguments, std::string_view name, Tick& ou
     return status;
   }
   std::int64_t value = 0;
-  const Status parsed = parse_i64(name, text, value);
+  const Status parsed = parse_tick(name, text, value);
   if (!parsed.ok()) {
     return parsed;
-  }
-  if (value < 0) {
-    return Status::error(StatusCode::InvalidArgument,
-                         std::string(name) + " must not be negative");
   }
   out = Tick(value);
   return Status::success();
@@ -240,6 +284,24 @@ Status optional_ratio(const Arguments& arguments, std::string_view name, std::in
   return Status::success();
 }
 
+/// True when everything written so far has reached standard output. The stream
+/// alone does not tell: the C library below it may still hold, or have lost, the
+/// bytes.
+bool output_written() {
+  std::cout.flush();
+  return static_cast<bool>(std::cout) && std::fflush(stdout) == 0 && std::ferror(stdout) == 0;
+}
+
+/// The exit code of a command whose answer was written. A caller that did not get
+/// the answer must not read a success.
+int answered(int exit_code) {
+  if (output_written()) {
+    return exit_code;
+  }
+  std::cerr << "power-capacity: the answer could not be written to standard output\n";
+  return exit_code == kExitOk ? kExitFailure : exit_code;
+}
+
 void emit(const power_capacity::cli::Report& report, bool json) {
   std::cout << (json ? report.render_json() : report.render_text());
 }
@@ -260,19 +322,21 @@ void emit_ok(const power_capacity::cli::Report& report, bool json) {
 }
 
 std::filesystem::path store_path(const Arguments& arguments) {
-  return std::filesystem::path(arguments.require("store"));
+  const std::string text = arguments.require("store");
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
 
-std::optional<StoreIdentity> expected_identity(const Arguments& arguments) {
+Status expected_identity(const Arguments& arguments, std::optional<StoreIdentity>& out) {
   if (!arguments.has("store-id")) {
-    return std::nullopt;
+    return Status::success();
   }
   const power_capacity::Result<StoreIdentity> identity =
       StoreIdentity::parse(arguments.require("store-id"));
   if (!identity.ok()) {
-    return std::nullopt;
+    return Status::error(identity.status().code(), "store-id: " + identity.status().message());
   }
-  return identity.value();
+  out = identity.value();
+  return Status::success();
 }
 
 Status apply_authority_options(const Arguments& arguments, Epoch& epoch, Incarnation& incarnation) {
@@ -295,6 +359,16 @@ Status apply_authority_options(const Arguments& arguments, Epoch& epoch, Incarna
   return Status::success();
 }
 
+/// What a command needs from the state it recovers from a store.
+enum class Qualification {
+  /// The command asks or changes something at `--as-of-tick`.
+  Required,
+  /// The command only describes the engine; it qualifies it when an instant is given.
+  WhenInstantGiven,
+  /// The command qualifies the state itself.
+  ByCommand,
+};
+
 /// Qualifies recovered state for the authority binding the store already
 /// records.
 ///
@@ -302,8 +376,13 @@ Status apply_authority_options(const Arguments& arguments, Epoch& epoch, Incarna
 /// different `--epoch` or `--incarnation` is told so and pointed at the
 /// `revalidate` command, because moving the binding is itself an authoritative
 /// act that advances the generation and must be stated explicitly.
-Status qualify(CapacityEngine& engine, const Arguments& arguments) {
-  if (engine.lifecycle() == EngineLifecycle::Current) {
+///
+/// The generation the caller expects is not compared here. The command itself
+/// compares it, and a mutation does so only after it has answered the replay of an
+/// idempotency key.
+Status qualify(CapacityEngine& engine, const Arguments& arguments, Qualification qualification) {
+  if (qualification == Qualification::ByCommand ||
+      engine.lifecycle() == EngineLifecycle::Current) {
     return Status::success();
   }
   if (engine.lifecycle() == EngineLifecycle::Closed) {
@@ -327,6 +406,9 @@ Status qualify(CapacityEngine& engine, const Arguments& arguments) {
             " incarnation " + std::to_string(current.value().incarnation.value()) +
             "; moving the binding is an authoritative act, so use the revalidate command");
   }
+  if (qualification == Qualification::WhenInstantGiven && !arguments.has("as-of-tick")) {
+    return Status::success();
+  }
 
   Tick as_of;
   Status status = required_tick(arguments, "as-of-tick", as_of);
@@ -338,14 +420,6 @@ Status qualify(CapacityEngine& engine, const Arguments& arguments) {
   request.as_of = as_of;
   request.epoch = requested_epoch;
   request.incarnation = requested_incarnation;
-  if (arguments.has("expected-generation")) {
-    Generation generation;
-    status = required_generation(arguments, "expected-generation", generation);
-    if (!status.ok()) {
-      return status;
-    }
-    request.expected_generation = generation;
-  }
   const power_capacity::Result<power_capacity::RevalidationReport> report =
       engine.revalidate_recovered_state(request);
   if (!report.ok()) {
@@ -354,14 +428,78 @@ Status qualify(CapacityEngine& engine, const Arguments& arguments) {
   return Status::success();
 }
 
-power_capacity::Result<std::unique_ptr<CapacityEngine>> open_engine(const Arguments& arguments,
-                                                                    bool read_only) {
+/// Reads every `<id>=<generation>` value of one option. A second generation for
+/// the same source would silently replace a precondition the caller stated.
+Status parse_source_generations(const Arguments& arguments, const std::string& name,
+                                std::map<SourceId, Generation>& out) {
+  for (const std::string& entry : arguments.get_all(name)) {
+    const std::size_t equals = entry.find('=');
+    if (equals == std::string::npos) {
+      return Status::error(StatusCode::InvalidArgument,
+                           "--" + name + " expects <id>=<generation>, got '" + entry + "'");
+    }
+    const power_capacity::Result<SourceId> source =
+        SourceId::parse(entry.substr(0, equals), ResourceLimits::defaults().max_identifier_bytes);
+    if (!source.ok()) {
+      return source.status();
+    }
+    std::uint64_t value = 0;
+    const Status status = parse_u64(name + " generation", entry.substr(equals + 1), value);
+    if (!status.ok()) {
+      return status;
+    }
+    const auto recorded = out.emplace(source.value(), Generation(value));
+    if (!recorded.second && recorded.first->second != Generation(value)) {
+      return Status::error(StatusCode::InvalidArgument,
+                           "--" + name + " states two generations for source '" +
+                               source.value().value() + "'");
+    }
+  }
+  return Status::success();
+}
+
+/// The part of a mutation context that the command line alone decides.
+Status parse_mutation_options(const Arguments& arguments, MutationContext& context) {
+  Status status =
+      parse_source_generations(arguments, "expect-source", context.expected_source_generations);
+  if (!status.ok()) {
+    return status;
+  }
+  status =
+      parse_source_generations(arguments, "advance-source", context.advanced_source_generations);
+  if (!status.ok()) {
+    return status;
+  }
+  if (arguments.has("idempotency-key")) {
+    const power_capacity::Result<IdempotencyKey> key = IdempotencyKey::parse(
+        arguments.require("idempotency-key"), ResourceLimits::defaults().max_idempotency_key_bytes);
+    if (!key.ok()) {
+      return key.status();
+    }
+    context.idempotency_key = key.value();
+  }
+  return Status::success();
+}
+
+power_capacity::Result<std::unique_ptr<CapacityEngine>> open_engine(
+    const Arguments& arguments, bool read_only,
+    Qualification qualification = Qualification::Required) {
+  // Whatever the command line alone can be refused for is refused before the store
+  // is touched.
+  MutationContext unbound;
+  const Status readable = parse_mutation_options(arguments, unbound);
+  if (!readable.ok()) {
+    return readable;
+  }
   EngineOptions options;
+  const Status identity = expected_identity(arguments, options.expected_store_identity);
+  if (!identity.ok()) {
+    return identity;
+  }
   options.store_path = store_path(arguments);
   options.create_if_missing = arguments.flag("create");
   options.read_only = read_only;
   options.enforce_path_binding = arguments.flag("enforce-path-binding");
-  options.expected_store_identity = expected_identity(arguments);
   if (arguments.has("tick")) {
     std::int64_t value = 0;
     const Status status = parse_i64("tick", arguments.require("tick"), value);
@@ -383,7 +521,7 @@ power_capacity::Result<std::unique_ptr<CapacityEngine>> open_engine(const Argume
   if (!engine.ok()) {
     return engine.status();
   }
-  const Status qualified = qualify(*engine.value(), arguments);
+  const Status qualified = qualify(*engine.value(), arguments, qualification);
   if (!qualified.ok()) {
     return qualified;
   }
@@ -415,52 +553,7 @@ Status build_mutation_context(const Arguments& arguments, const CapacityEngine& 
     return status;
   }
   context.expected_generation = generation;
-
-  for (const std::string& entry : arguments.get_all("expect-source")) {
-    const std::size_t equals = entry.find('=');
-    if (equals == std::string::npos) {
-      return Status::error(StatusCode::InvalidArgument,
-                           "--expect-source expects <id>=<generation>, got '" + entry + "'");
-    }
-    const power_capacity::Result<SourceId> source =
-        SourceId::parse(entry.substr(0, equals), ResourceLimits::defaults().max_identifier_bytes);
-    if (!source.ok()) {
-      return source.status();
-    }
-    std::uint64_t value = 0;
-    status = parse_u64("expect-source generation", entry.substr(equals + 1), value);
-    if (!status.ok()) {
-      return status;
-    }
-    context.expected_source_generations[source.value()] = Generation(value);
-  }
-  for (const std::string& entry : arguments.get_all("advance-source")) {
-    const std::size_t equals = entry.find('=');
-    if (equals == std::string::npos) {
-      return Status::error(StatusCode::InvalidArgument,
-                           "--advance-source expects <id>=<generation>, got '" + entry + "'");
-    }
-    const power_capacity::Result<SourceId> source =
-        SourceId::parse(entry.substr(0, equals), ResourceLimits::defaults().max_identifier_bytes);
-    if (!source.ok()) {
-      return source.status();
-    }
-    std::uint64_t value = 0;
-    status = parse_u64("advance-source generation", entry.substr(equals + 1), value);
-    if (!status.ok()) {
-      return status;
-    }
-    context.advanced_source_generations[source.value()] = Generation(value);
-  }
-  if (arguments.has("idempotency-key")) {
-    const power_capacity::Result<IdempotencyKey> key = IdempotencyKey::parse(
-        arguments.require("idempotency-key"), ResourceLimits::defaults().max_idempotency_key_bytes);
-    if (!key.ok()) {
-      return key.status();
-    }
-    context.idempotency_key = key.value();
-  }
-  return Status::success();
+  return parse_mutation_options(arguments, context);
 }
 
 Status build_evidence(const Arguments& arguments, std::optional<EvidenceRef>& out) {
@@ -657,6 +750,10 @@ Status build_group(const Arguments& arguments, RedundancyGroup& group) {
   if (!status.ok()) {
     return status;
   }
+  if (tolerance > std::numeric_limits<std::uint32_t>::max()) {
+    return Status::error(StatusCode::LimitExceeded,
+                         "tolerance " + tolerance_text + " is above every supported tolerance");
+  }
   group.required_simultaneous_failures = static_cast<std::uint32_t>(tolerance);
 
   std::string authority;
@@ -698,7 +795,10 @@ Status command_init(const Arguments& arguments, power_capacity::cli::Report& rep
   options.path = store_path(arguments);
   options.create_if_missing = true;
   options.access = power_capacity::StoreAccess::ReadWrite;
-  options.expected_store_identity = expected_identity(arguments);
+  const Status identity = expected_identity(arguments, options.expected_store_identity);
+  if (!identity.ok()) {
+    return identity;
+  }
   Tick tick;
   const Status status = required_tick(arguments, "tick", tick);
   if (!status.ok()) {
@@ -733,13 +833,19 @@ Status command_init(const Arguments& arguments, power_capacity::cli::Report& rep
 }
 
 Status command_verify(const Arguments& arguments, power_capacity::cli::Report& report) {
+  StoreReadOptions options;
+  const Status identity = expected_identity(arguments, options.expected_store_identity);
+  if (!identity.ok()) {
+    return identity;
+  }
+  options.enforce_path_binding = arguments.flag("enforce-path-binding");
   const Status status =
-      power_capacity::CapacityStore::verify_file(store_path(arguments));
+      power_capacity::CapacityStore::verify_file(store_path(arguments), options);
   if (!status.ok()) {
     return status;
   }
   const power_capacity::Result<std::shared_ptr<const power_capacity::CapacityState>> state =
-      power_capacity::CapacityStore::read_file(store_path(arguments), StoreReadOptions{});
+      power_capacity::CapacityStore::read_file(store_path(arguments), options);
   if (!state.ok()) {
     return state.status();
   }
@@ -758,7 +864,10 @@ Status command_inspect(const Arguments& arguments, power_capacity::cli::Report& 
   power_capacity::StoreOpenOptions options;
   options.path = store_path(arguments);
   options.access = power_capacity::StoreAccess::ReadOnly;
-  options.expected_store_identity = expected_identity(arguments);
+  const Status identity = expected_identity(arguments, options.expected_store_identity);
+  if (!identity.ok()) {
+    return identity;
+  }
   options.enforce_path_binding = arguments.flag("enforce-path-binding");
   const power_capacity::Result<std::shared_ptr<power_capacity::CapacityStore>> store =
       power_capacity::CapacityStore::open(options);
@@ -1019,15 +1128,20 @@ Status command_advance_source(const Arguments& arguments, power_capacity::cli::R
     return committed.status();
   }
   report.text("source", source.value().value());
-  report.unsigned_integer("generation", next);
+  report.unsigned_integer("source_generation", next);
   report_commit(committed.value(), report);
   return Status::success();
 }
 
 Status command_revalidate(const Arguments& arguments, power_capacity::cli::Report& report) {
-  const power_capacity::Result<std::unique_ptr<CapacityEngine>> engine = open_engine(arguments, false);
+  const power_capacity::Result<std::unique_ptr<CapacityEngine>> engine =
+      open_engine(arguments, false, Qualification::ByCommand);
   if (!engine.ok()) {
     return engine.status();
+  }
+  const power_capacity::Result<power_capacity::EngineStatus> current = engine.value()->status();
+  if (!current.ok()) {
+    return current.status();
   }
   Tick as_of;
   Status status = required_tick(arguments, "as-of-tick", as_of);
@@ -1036,6 +1150,8 @@ Status command_revalidate(const Arguments& arguments, power_capacity::cli::Repor
   }
   power_capacity::RevalidationRequest request;
   request.as_of = as_of;
+  request.epoch = current.value().epoch;
+  request.incarnation = current.value().incarnation;
   status = apply_authority_options(arguments, request.epoch, request.incarnation);
   if (!status.ok()) {
     return status;
@@ -1247,13 +1363,26 @@ Status command_evaluate(const Arguments& arguments, power_capacity::cli::Report&
 
 Status command_status(const Arguments& arguments, power_capacity::cli::Report& report) {
   const power_capacity::Result<std::unique_ptr<CapacityEngine>> engine =
-      open_engine(arguments, !arguments.flag("writable"));
+      open_engine(arguments, !arguments.flag("writable"), Qualification::WhenInstantGiven);
   if (!engine.ok()) {
     return engine.status();
   }
   const power_capacity::Result<power_capacity::EngineStatus> status = engine.value()->status();
   if (!status.ok()) {
     return status.status();
+  }
+  if (arguments.has("expected-generation")) {
+    Generation generation;
+    const Status expected = required_generation(arguments, "expected-generation", generation);
+    if (!expected.ok()) {
+      return expected;
+    }
+    if (generation != status.value().store.generation) {
+      return Status::error(StatusCode::StaleGeneration,
+                           "status expects generation " + std::to_string(generation.value()) +
+                               " but the current generation is " +
+                               std::to_string(status.value().store.generation.value()));
+    }
   }
   report.text("lifecycle", power_capacity::to_string(status.value().lifecycle));
   report.boolean("durable", status.value().durable);
@@ -1296,8 +1425,9 @@ void print_usage() {
       "  erase-load          Remove a load.\n"
       "  put-group           Commit a redundancy group.\n"
       "  erase-group         Remove a redundancy group.\n"
-      "  advance-source      Record that a source generation advanced.\n"
-      "  revalidate          Qualify recovered state against current evidence.\n"
+      "  advance-source      Record that a source advanced; cite its old generation\n"
+      "                      with --expect-source.\n"
+      "  revalidate          Qualify recovered state, or move the authority binding.\n"
       "  assess              Answer the capacity question for one domain.\n"
       "  evaluate            Evaluate a proposed load against current authority.\n"
       "\n"
@@ -1306,8 +1436,8 @@ void print_usage() {
       "  --store-id <hex>          Expected store identity; a mismatch is refused.\n"
       "  --json                    Emit one JSON object instead of key=value lines.\n"
       "  --tick <n>                Creation instant. init only.\n"
-      "  --epoch <n>               Control-plane epoch. Default 0.\n"
-      "  --incarnation <n>         Controller incarnation. Default 0.\n"
+      "  --epoch <n>               Control-plane epoch. Default: 0 for init, else the store's.\n"
+      "  --incarnation <n>         Controller incarnation. Default: like --epoch.\n"
       "  --as-of-tick <n>          Logical instant of the question or the evidence.\n"
       "  --expected-generation <n> Required precondition on every mutation.\n"
       "  --expect-source <id>=<n>  Source generation the caller read. Repeatable.\n"
@@ -1315,84 +1445,310 @@ void print_usage() {
       "  --idempotency-key <key>   Bounded replay key for a mutation.\n"
       "  --read-only               assess and evaluate only: read without the writer lock.\n"
       "\n"
-      "Evidence options (all required together, or none):\n"
+      "Evidence options (the first four together, or none; the last two default to 0):\n"
       "  --evidence-id, --evidence-source, --observed-tick, --valid-until-tick,\n"
       "  --revision, --evidence-generation\n"
       "\n"
       "Exit codes: 0 success, 1 typed error, 2 usage error.\n";
 }
 
+using Names = std::vector<std::string_view>;
+
+struct CommandOptions {
+  Names required;
+  Names accepted;
+};
+
+Names join(std::initializer_list<Names> parts) {
+  Names all;
+  for (const Names& part : parts) {
+    all.insert(all.end(), part.begin(), part.end());
+  }
+  return all;
+}
+
+/// What each command takes besides `--store`, `--store-id`, and `--json`.
+const std::map<std::string_view, CommandOptions>& command_options() {
+  static const Names authority = {"epoch", "incarnation"};
+  static const Names evidence = {"evidence-id",      "evidence-source", "observed-tick",
+                                 "valid-until-tick", "revision",        "evidence-generation"};
+  static const Names binding = {"enforce-path-binding"};
+  static const Names opening = join({authority, binding});
+  static const Names question = join({opening, Names{"expected-generation", "read-only"}});
+  static const Names mutation =
+      join({opening, Names{"expect-source", "advance-source", "idempotency-key", "create", "tick"}});
+  static const Names replacement =
+      join({mutation, evidence, Names{"must-exist", "must-not-exist"}});
+  static const Names erasure = {"id", "as-of-tick", "expected-generation"};
+  static const std::map<std::string_view, CommandOptions> table = {
+      {"version", CommandOptions{Names{}, Names{}}},
+      {"init", CommandOptions{Names{"tick"}, authority}},
+      {"verify", CommandOptions{Names{}, binding}},
+      {"inspect", CommandOptions{Names{}, binding}},
+      {"status",
+       CommandOptions{Names{}, join({opening, Names{"as-of-tick", "expected-generation",
+                                                    "writable", "create", "tick"}})}},
+      {"put-domain",
+       CommandOptions{Names{"id", "nominal-w", "usable-w", "as-of-tick", "expected-generation"},
+                      join({replacement, Names{"kind", "label", "parent", "derate-bp",
+                                               "degrade-bp", "reserve-mode", "reserve-w",
+                                               "reserve-bp", "state", "cause"}})}},
+      {"erase-domain", CommandOptions{erasure, mutation}},
+      {"put-load", CommandOptions{Names{"id", "domain", "load-w", "authority", "as-of-tick",
+                                        "expected-generation"},
+                                  join({replacement, Names{"class", "label"}})}},
+      {"erase-load", CommandOptions{erasure, mutation}},
+      {"put-group", CommandOptions{Names{"id", "member", "tolerance", "policy-authority",
+                                         "as-of-tick", "expected-generation"},
+                                   join({replacement, Names{"class", "label"}})}},
+      {"erase-group", CommandOptions{erasure, mutation}},
+      {"advance-source",
+       CommandOptions{Names{"source", "to-generation", "as-of-tick", "expected-generation"},
+                      mutation}},
+      {"revalidate", CommandOptions{Names{"as-of-tick"},
+                                    join({opening, Names{"expected-generation", "create", "tick"}})}},
+      {"assess", CommandOptions{Names{"domain", "as-of-tick"}, question}},
+      {"evaluate", CommandOptions{Names{"id", "domain", "load-w", "as-of-tick"},
+                                  join({question, Names{"class"}})}},
+  };
+  return table;
+}
+
+bool contains(const Names& names, std::string_view name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
+}
+
+/// Checks the text of a number, whatever the model later says about its value.
+Status check_number(const std::string& name, const std::string& text) {
+  static const Names ticks = {"tick", "as-of-tick", "observed-tick", "valid-until-tick"};
+  static const Names counters = {"epoch",         "incarnation",         "expected-generation",
+                                 "revision",      "evidence-generation", "tolerance",
+                                 "to-generation"};
+  static const Names quantities = {"nominal-w", "usable-w",   "reserve-w", "load-w",
+                                   "derate-bp", "degrade-bp", "reserve-bp"};
+  std::int64_t signed_value = 0;
+  std::uint64_t unsigned_value = 0;
+  if (contains(ticks, name)) {
+    return parse_tick(name, text, signed_value);
+  }
+  if (contains(counters, name)) {
+    return parse_u64(name, text, unsigned_value);
+  }
+  if (contains(quantities, name)) {
+    return parse_i64(name, text, signed_value);
+  }
+  return Status::success();
+}
+
+Status usage_error(const std::string& message) {
+  return Status::error(StatusCode::InvalidArgument, message);
+}
+
+/// Refuses a command line that does not say exactly one thing, before anything is
+/// opened. An option the command would not read is refused instead of ignored,
+/// because the caller believes that it holds.
+Status check_command_line(const Arguments& arguments, const std::string& command,
+                          const CommandOptions& options) {
+  if (arguments.positional().size() > 1) {
+    return usage_error("command '" + command + "' does not take the word '" +
+                       arguments.positional()[1] + "'");
+  }
+  static const Names common = {"store", "store-id", "json"};
+  static const Names repeatable = {"expect-source", "advance-source", "member"};
+  const auto taken = [&options](const std::string& name) {
+    return contains(common, name) || contains(options.required, name) ||
+           contains(options.accepted, name);
+  };
+  for (const std::string& name : arguments.flags()) {
+    if (!taken(name)) {
+      return usage_error("command '" + command + "' does not take --" + name);
+    }
+    if (!is_flag_option(name)) {
+      return usage_error("option --" + name + " needs a value; a value that begins with -- is given as --" +
+                         name + "=<value>");
+    }
+  }
+  for (const auto& entry : arguments.values()) {
+    const std::string& name = entry.first;
+    if (!taken(name)) {
+      return usage_error("command '" + command + "' does not take --" + name);
+    }
+    if (is_flag_option(name)) {
+      return usage_error("option --" + name + " takes no value");
+    }
+    if (entry.second.size() > 1 && !contains(repeatable, name)) {
+      return usage_error("option --" + name + " is given more than once");
+    }
+    for (const std::string& value : entry.second) {
+      const Status number = check_number(name, value);
+      if (!number.ok()) {
+        return number;
+      }
+    }
+  }
+  for (const std::string_view name : options.required) {
+    if (!arguments.has(name)) {
+      return usage_error("missing required option --" + std::string(name));
+    }
+  }
+  if (command == "put-group" && arguments.get_all("member").size() < 2) {
+    return usage_error("--member must be given at least twice for a redundancy group");
+  }
+  static const Names evidence = {"evidence-id", "evidence-source", "observed-tick",
+                                 "valid-until-tick"};
+  const auto given = [&arguments](std::string_view name) { return arguments.has(name); };
+  if ((given("revision") || given("evidence-generation") ||
+       std::any_of(evidence.begin(), evidence.end(), given)) &&
+      !std::all_of(evidence.begin(), evidence.end(), given)) {
+    return usage_error(
+        "--evidence-id, --evidence-source, --observed-tick, and --valid-until-tick are given "
+        "together or not at all");
+  }
+  if (given("must-exist") && given("must-not-exist")) {
+    return usage_error("--must-exist and --must-not-exist exclude each other");
+  }
+  if (given("tick") && command != "init" && !given("create")) {
+    return usage_error("--tick is the creation instant of a store, and command '" + command +
+                       "' creates none");
+  }
+  return Status::success();
+}
+
+Status run_command(const Arguments& arguments, const std::string& command,
+                   power_capacity::cli::Report& report) {
+  if (command == "init") {
+    return command_init(arguments, report);
+  }
+  if (command == "verify") {
+    return command_verify(arguments, report);
+  }
+  if (command == "inspect") {
+    return command_inspect(arguments, report);
+  }
+  if (command == "status") {
+    return command_status(arguments, report);
+  }
+  if (command == "put-domain") {
+    return command_put_domain(arguments, report);
+  }
+  if (command == "erase-domain") {
+    return command_erase_domain(arguments, report);
+  }
+  if (command == "put-load") {
+    return command_put_load(arguments, report);
+  }
+  if (command == "erase-load") {
+    return command_erase_load(arguments, report);
+  }
+  if (command == "put-group") {
+    return command_put_group(arguments, report);
+  }
+  if (command == "erase-group") {
+    return command_erase_group(arguments, report);
+  }
+  if (command == "advance-source") {
+    return command_advance_source(arguments, report);
+  }
+  if (command == "revalidate") {
+    return command_revalidate(arguments, report);
+  }
+  if (command == "assess") {
+    return command_assess(arguments, report);
+  }
+  return command_evaluate(arguments, report);
+}
+
+/// The arguments after the program name, as UTF-8. On Windows `argv` holds them in
+/// the active code page, which cannot name every store path and would hand the
+/// model labels that are not UTF-8.
+std::vector<std::string> utf8_arguments(int argc, char** argv) {
+  std::vector<std::string> tokens;
+#if defined(_WIN32)
+  int count = 0;
+  wchar_t** const wide = ::CommandLineToArgvW(::GetCommandLineW(), &count);
+  if (wide != nullptr) {
+    for (int index = 1; index < count; ++index) {
+      const int size =
+          ::WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+      std::string token(static_cast<std::size_t>(size > 0 ? size : 1), '\0');
+      ::WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, token.data(), size, nullptr, nullptr);
+      token.pop_back();
+      tokens.push_back(std::move(token));
+    }
+    ::LocalFree(wide);
+    return tokens;
+  }
+#endif
+  for (int index = 1; index < argc; ++index) {
+    tokens.emplace_back(argv[index]);
+  }
+  return tokens;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const Arguments arguments = Arguments::parse(argc - 1, argv + 1);
+  const Arguments arguments = Arguments::parse(utf8_arguments(argc, argv));
   const std::vector<std::string>& positional = arguments.positional();
-  if (positional.empty()) {
+  std::string command;
+  if (!positional.empty()) {
+    command = positional.front();
+  } else if (arguments.flag("help")) {
+    command = "help";
+  } else if (arguments.flag("version")) {
+    command = "version";
+  } else {
     print_usage();
-    return kExitUsage;
+    return answered(kExitUsage);
   }
-  const std::string command = positional.front();
   const bool json = arguments.flag("json");
 
-  if (command == "version" || command == "--version") {
-    power_capacity::cli::Report report;
+  if (command == "help") {
+    print_usage();
+    return answered(kExitOk);
+  }
+  const auto options = command_options().find(command);
+  if (options == command_options().end()) {
+    emit_error(Status::error(StatusCode::Unsupported, "unknown command '" + command + "'"), json);
+    return answered(kExitUsage);
+  }
+  if (command != "version" && !arguments.has("store")) {
+    emit_error(Status::error(StatusCode::InvalidArgument,
+                             "command '" + command + "' requires --store <path>"),
+               json);
+    return answered(kExitUsage);
+  }
+  if (!positional.empty()) {
+    const Status understood = check_command_line(arguments, command, options->second);
+    if (!understood.ok()) {
+      emit_error(understood, json);
+      return answered(kExitUsage);
+    }
+  }
+
+  power_capacity::cli::Report report;
+  if (command == "version") {
     report.text("name", "power-capacity");
     report.text("version", POWER_CAPACITY_VERSION_STRING);
     report.integer("version_major", power_capacity::Version::major);
     report.integer("version_minor", power_capacity::Version::minor);
     report.integer("version_patch", power_capacity::Version::patch);
     emit_ok(report, json);
-    return kExitOk;
-  }
-  if (command == "help" || command == "-h" || command == "--help") {
-    print_usage();
-    return kExitOk;
-  }
-  if (command != "init" && !arguments.has("store")) {
-    emit_error(Status::error(StatusCode::InvalidArgument,
-                             "command '" + command + "' requires --store <path>"),
-               json);
-    return kExitUsage;
+    return answered(kExitOk);
   }
 
-  power_capacity::cli::Report report;
-  Status status = Status::error(StatusCode::Unsupported, "unknown command '" + command + "'");
-  if (command == "init") {
-    status = command_init(arguments, report);
-  } else if (command == "verify") {
-    status = command_verify(arguments, report);
-  } else if (command == "inspect") {
-    status = command_inspect(arguments, report);
-  } else if (command == "status") {
-    status = command_status(arguments, report);
-  } else if (command == "put-domain") {
-    status = command_put_domain(arguments, report);
-  } else if (command == "erase-domain") {
-    status = command_erase_domain(arguments, report);
-  } else if (command == "put-load") {
-    status = command_put_load(arguments, report);
-  } else if (command == "erase-load") {
-    status = command_erase_load(arguments, report);
-  } else if (command == "put-group") {
-    status = command_put_group(arguments, report);
-  } else if (command == "erase-group") {
-    status = command_erase_group(arguments, report);
-  } else if (command == "advance-source") {
-    status = command_advance_source(arguments, report);
-  } else if (command == "revalidate") {
-    status = command_revalidate(arguments, report);
-  } else if (command == "assess") {
-    status = command_assess(arguments, report);
-  } else if (command == "evaluate") {
-    status = command_evaluate(arguments, report);
+  Status status = Status::success();
+  try {
+    status = run_command(arguments, command, report);
+  } catch (const std::filesystem::filesystem_error& error) {
+    status = Status::error(StatusCode::IoFailure, error.what());
+  } catch (const std::exception& error) {
+    status = Status::error(StatusCode::Unknown, error.what());
   }
-
   if (!status.ok()) {
     emit_error(status, json);
-    return status.code() == StatusCode::Unsupported && command != "help" && command != "version"
-               ? kExitUsage
-               : kExitFailure;
+    return answered(kExitFailure);
   }
   emit_ok(report, json);
-  return kExitOk;
+  return answered(kExitOk);
 }

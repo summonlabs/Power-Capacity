@@ -38,6 +38,11 @@ option(POWER_CAPACITY_WARNINGS_AS_ERRORS "Treat first-party compiler warnings as
 set(POWER_CAPACITY_DOWNSTREAM_PREFIX "" CACHE PATH
   "Install prefix of a previous Power Capacity installation; enables the downstream consumer test")
 
+# Windows looks for a shared library beside the program, so both go into one folder.
+if(BUILD_SHARED_LIBS AND WIN32 AND POWER_CAPACITY_IS_TOP_LEVEL AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
+
 # ---------------------------------------------------------------------------
 # First-party compile options
 # ---------------------------------------------------------------------------
@@ -108,6 +113,9 @@ target_include_directories(power_capacity
     "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 target_compile_features(power_capacity PUBLIC cxx_std_20)
+# The engine uses mutexes and an atomic shared pointer.
+find_package(Threads REQUIRED)
+target_link_libraries(power_capacity PUBLIC Threads::Threads)
 power_capacity_apply_strict_options(power_capacity)
 
 set_target_properties(power_capacity PROPERTIES

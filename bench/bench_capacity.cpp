@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "power_capacity/engine.hpp"
@@ -127,8 +128,55 @@ Model build_model(int rows, int leaves_per_row) {
   return model;
 }
 
+/// A directory of this run alone, removed again however the run ends. It is created
+/// below the given directory, and nothing else in there is touched.
+class Scratch {
+ public:
+  explicit Scratch(const std::filesystem::path& base) {
+    std::error_code error;
+    created_base_ = std::filesystem::create_directories(base, error);
+    base_ = base;
+    for (std::uint64_t stamp = now_nanos(); !error; ++stamp) {
+      const std::filesystem::path candidate =
+          base / ("power-capacity-benchmark-" + std::to_string(stamp));
+      if (std::filesystem::create_directory(candidate, error) && !error) {
+        path_ = candidate;
+        return;
+      }
+    }
+    std::cerr << "could not create a scratch directory in " << path_to_utf8(base) << ": "
+              << error.message() << "\n";
+  }
+  ~Scratch() { remove(); }
+  Scratch(const Scratch&) = delete;
+  Scratch& operator=(const Scratch&) = delete;
+
+  const std::filesystem::path& path() const noexcept { return path_; }
+
+  /// True when nothing of this run is left.
+  bool remove() {
+    std::error_code error;
+    if (!path_.empty()) {
+      std::filesystem::remove_all(path_, error);
+      if (error) {
+        return false;
+      }
+      path_.clear();
+    }
+    if (created_base_) {
+      std::filesystem::remove(base_, error);
+    }
+    return true;
+  }
+
+ private:
+  std::filesystem::path base_;
+  std::filesystem::path path_;
+  bool created_base_ = false;
+};
+
 /// Commits the whole model, one commit per record, exactly as a control plane
-/// would, and returns the number of commits.
+/// would, and returns the number of commits, or zero when one was refused.
 std::uint64_t load_model(CapacityEngine& engine, const Model& model, Tick as_of) {
   std::uint64_t commits = 0;
   MutationContext context;
@@ -138,7 +186,7 @@ std::uint64_t load_model(CapacityEngine& engine, const Model& model, Tick as_of)
     const auto committed = engine.put_domain(domain, PresenceExpectation::MustNotExist, context);
     if (!committed.ok()) {
       std::cerr << "benchmark setup failed: " << committed.status().to_string() << "\n";
-      std::exit(1);
+      return 0;
     }
     ++commits;
   }
@@ -147,7 +195,7 @@ std::uint64_t load_model(CapacityEngine& engine, const Model& model, Tick as_of)
     const auto committed = engine.put_load(load, PresenceExpectation::MustNotExist, context);
     if (!committed.ok()) {
       std::cerr << "benchmark setup failed: " << committed.status().to_string() << "\n";
-      std::exit(1);
+      return 0;
     }
     ++commits;
   }
@@ -156,7 +204,7 @@ std::uint64_t load_model(CapacityEngine& engine, const Model& model, Tick as_of)
     const auto committed = engine.put_group(model.group, PresenceExpectation::MustNotExist, context);
     if (!committed.ok()) {
       std::cerr << "benchmark setup failed: " << committed.status().to_string() << "\n";
-      std::exit(1);
+      return 0;
     }
     ++commits;
   }
@@ -166,13 +214,12 @@ std::uint64_t load_model(CapacityEngine& engine, const Model& model, Tick as_of)
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::filesystem::path scratch =
-      argc > 1 ? std::filesystem::path(argv[1])
-               : std::filesystem::temp_directory_path() / "power-capacity-benchmark";
-  std::error_code error;
-  std::filesystem::remove_all(scratch, error);
-  std::filesystem::create_directories(scratch, error);
-  const std::filesystem::path store_path = scratch / "bench.pcstore";
+  Scratch scratch(argc > 1 ? std::filesystem::path(argv[1])
+                           : std::filesystem::temp_directory_path());
+  if (scratch.path().empty()) {
+    return 1;
+  }
+  const std::filesystem::path store_path = scratch.path() / "bench.pcstore";
 
   constexpr int kRows = 40;
   constexpr int kLeavesPerRow = 12;
@@ -186,6 +233,7 @@ int main(int argc, char** argv) {
   // ------------------------------------------------------------------
   // Setup: one durable commit per record.
   // ------------------------------------------------------------------
+  std::uint64_t setup_commits = 0;
   {
     EngineOptions options;
     options.store_path = store_path;
@@ -196,12 +244,15 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::uint64_t setup_start = now_nanos();
-    const std::uint64_t commits = load_model(*engine.value(), model, Tick(10));
+    setup_commits = load_model(*engine.value(), model, Tick(10));
     const std::uint64_t setup_end = now_nanos();
+    if (setup_commits == 0) {
+      return 1;
+    }
     std::printf("%-46s %12.1f ns/op %14s   (%llu commits)\n",
                 "durable commit, model setup (flush included)",
-                static_cast<double>(setup_end - setup_start) / static_cast<double>(commits), "",
-                static_cast<unsigned long long>(commits));
+                static_cast<double>(setup_end - setup_start) / static_cast<double>(setup_commits),
+                "", static_cast<unsigned long long>(setup_commits));
     engine.value()->close();
   }
 
@@ -215,6 +266,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   const std::uint64_t model_commits = load_model(*memory.value(), model, Tick(10));
+  if (model_commits == 0) {
+    return 1;
+  }
   std::printf("in-memory model built with %llu commits\n\n",
               static_cast<unsigned long long>(model_commits));
 
@@ -392,9 +446,17 @@ int main(int argc, char** argv) {
     std::printf("final generation: %llu, domains: %zu\n",
                 static_cast<unsigned long long>(final_state.value()->generation().value()),
                 final_state.value()->domain_count());
+    // A new store is at generation one, and every commit advances it by exactly one.
+    const std::uint64_t expected_generation = 1 + setup_commits + commits;
+    if (final_state.value()->generation().value() != expected_generation ||
+        final_state.value()->domain_count() != expected_domains) {
+      std::cerr << "benchmark store does not match its commits: expected generation "
+                << expected_generation << " with " << expected_domains << " domains\n";
+      return 1;
+    }
   }
 
-  std::filesystem::remove_all(scratch, error);
-  std::printf("residue removed: %s\n", std::filesystem::exists(scratch) ? "no" : "yes");
-  return std::filesystem::exists(scratch) ? 1 : 0;
+  const bool removed = scratch.remove();
+  std::printf("residue removed: %s\n", removed ? "yes" : "no");
+  return removed ? 0 : 1;
 }
