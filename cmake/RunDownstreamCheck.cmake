@@ -19,7 +19,9 @@ set(pc_vcvars "")
 if(WIN32 AND DEFINED PC_VCVARS AND NOT PC_VCVARS STREQUAL "")
   set(pc_vcvars "${PC_VCVARS}")
 elseif(WIN32)
-  set(pc_program_files_x86 "$ENV{ProgramFiles\(x86\)}")
+  # The parentheses of the name cannot be written inside the reference itself.
+  set(pc_program_files_name "ProgramFiles(x86)")
+  set(pc_program_files_x86 "$ENV{${pc_program_files_name}}")
   set(pc_vswhere "${pc_program_files_x86}/Microsoft Visual Studio/Installer/vswhere.exe")
   if(EXISTS "${pc_vswhere}")
     execute_process(COMMAND "${pc_vswhere}" -latest -products * -requires

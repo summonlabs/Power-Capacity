@@ -48,9 +48,9 @@ int main(int argc, char** argv) {
   std::cout << "power_capacity_version=" << POWER_CAPACITY_VERSION_STRING << "\n";
   std::cout << "linked_version=" << Version::string << "\n";
 
-  constexpr Tick kCreated(0);
-  constexpr Tick kAsOf(100);
-  constexpr Tick kValidUntil(1000);
+  static constexpr Tick kCreated(0);
+  static constexpr Tick kAsOf(100);
+  static constexpr Tick kValidUntil(1000);
 
   const auto make_domain = [](const std::string& id, std::int64_t watts,
                               const char* parent) -> Result<PowerDomain> {
